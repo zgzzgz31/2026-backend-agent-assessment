@@ -81,7 +81,9 @@ python demo.py
 ├── main.py                                # 免安装 CLI 启动入口
 ├── demo.py                                # 离线 / 在线端到端演示脚本
 ├── docs/
-│   └── ai_prompt_and_troubleshooting_log.md  # Vibe Coding Prompt 与排障记录
+│   ├── ai_prompt_and_troubleshooting_log.md  # Vibe Coding Prompt 与排障记录
+│   └── images/
+│       └── mini_agent_architecture.png       # MiniAgent 高清系统架构图（2x Retina）
 ├── src/mini_agent/
 │   ├── config.py                          # 纯标准库 .env 与环境变量加载器
 │   ├── types.py                           # 核心数据结构（Turn / ToolCall / TraceRun 等）
@@ -110,22 +112,7 @@ python demo.py
 
 ## 3. 系统架构设计
 
-```mermaid
-flowchart TD
-    U["用户输入 + session_id"] --> SM["SessionManager (会话隔离与持久化)"]
-    SM --> CM["ContextManager (会话快照 / 历史压缩 / 请求预算检查)"]
-    CM --> LOOP["MiniAgent 4-Step Loop (max_iterations 保护)"]
-    LOOP --> LLM["LLMClient (OpenAI-Compatible HTTP / Scripted Mock)"]
-    LLM --> PARSER["OutputParser (提取 thought / tool_calls / final_answer)"]
-    PARSER -->|格式异常| REPAIR["注入纠错提示自修复 (bounded retries)"]
-    REPAIR --> CM
-    PARSER -->|tool_calls| REG["ToolRegistry (JSON Schema 校验 + 安全执行)"]
-    REG --> TOOLS["Built-in Tools (calculator / search / weather / session-scoped todo)"]
-    TOOLS -->|ToolResult Observation| CM
-    PARSER -->|final_answer| SAVE["保存原子 Turn & Session 状态"]
-    LOOP -.每步事件.-> TRACE["ExecutionTracer (内存追踪 + JSONL 日志)"]
-    SAVE --> OUT["RunResult 返回给用户"]
-```
+![MiniAgent 系统架构设计](docs/images/mini_agent_architecture.png)
 
 ### 3.1 核心 4 步 Loop（`src/mini_agent/agent.py`）
 1. **Step 1（准备会话）** 校验输入，获取或创建独立的 `Session`。本轮在草稿中编辑历史和摘要，工具在单独复制的状态上执行。保存时先原子写入文件，成功后才更新内存中的会话。模型调用、解析、预算检查或保存失败时丢弃草稿，保留原来的待办、历史、摘要、轮次编号和更新时间，并结束 Trace。
