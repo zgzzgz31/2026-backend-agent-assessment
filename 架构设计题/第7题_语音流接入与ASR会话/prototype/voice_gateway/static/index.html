@@ -1,0 +1,835 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='16' fill='%232563eb'/><text x='32' y='44' font-size='34' text-anchor='middle' fill='white'>🎙</text></svg>" />
+<title>智能硬件语音流接入与 ASR 会话 · 实时内核演示台</title>
+<style>
+  :root {
+    --bg: #f1f5f9;
+    --card: #ffffff;
+    --border: #e2e8f0;
+    --text: #0f172a;
+    --muted: #64748b;
+    --blue: #2563eb;
+    --blue-bg: #eff6ff;
+    --green: #16a34a;
+    --green-bg: #f0fdf4;
+    --teal: #0d9488;
+    --teal-bg: #f0fdfa;
+    --amber: #d97706;
+    --amber-bg: #fffbeb;
+    --red: #dc2626;
+    --red-bg: #fef2f2;
+    --purple: #7c3aed;
+    --purple-bg: #f5f3ff;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Microsoft YaHei", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Header */
+  .topbar {
+    background: #ffffff;
+    border-bottom: 1px solid var(--border);
+    padding: 14px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+  }
+  .topbar-title h1 { font-size: 19px; font-weight: 700; color: #0f172a; }
+  .topbar-title p { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .topbar-actions { display: flex; align-items: center; gap: 12px; }
+  .ws-pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--green-bg); color: var(--green); border: 1px solid #bbf7d0;
+  }
+  .ws-pill.offline { background: var(--red-bg); color: var(--red); border-color: #fecaca; }
+  .ws-dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .btn-reset {
+    padding: 6px 14px; border-radius: 8px; border: 1px solid var(--border);
+    background: #fff; color: #334155; font-size: 12.5px; font-weight: 600; cursor: pointer;
+    transition: all 0.15s;
+  }
+  .btn-reset:hover { background: #f8fafc; border-color: #cbd5e1; }
+
+  /* 3-Column Main Layout */
+  .main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 330px minmax(380px, 1fr) 410px;
+    gap: 16px;
+    padding: 16px 20px 20px;
+    max-width: 1680px;
+    width: 100%;
+    margin: 0 auto;
+  }
+  @media (max-width: 1240px) {
+    .main { grid-template-columns: 1fr; }
+  }
+
+  .panel {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 16px;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.03);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .panel-header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding-bottom: 10px; border-bottom: 1px solid #f1f5f9;
+  }
+  .panel-header h2 { font-size: 15px; font-weight: 700; color: #1e293b; }
+  .tag {
+    font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 999px;
+    background: var(--blue-bg); color: var(--blue);
+  }
+
+  /* Left: Scenario Buttons */
+  .scenario-list { display: flex; flex-direction: column; gap: 10px; }
+  .scenario-btn {
+    text-align: left; width: 100%;
+    border: 1.5px solid var(--border); border-radius: 11px;
+    background: #f8fafc; padding: 12px 13px; cursor: pointer;
+    transition: all 0.18s; position: relative;
+  }
+  .scenario-btn:hover:not(:disabled) {
+    border-color: var(--blue); background: var(--blue-bg);
+    transform: translateY(-1px); box-shadow: 0 4px 10px rgba(37, 99, 235, 0.1);
+  }
+  .scenario-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+  .scenario-btn.running {
+    border-color: var(--amber); background: var(--amber-bg);
+    box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.18);
+  }
+  .scenario-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .scenario-title { font-size: 13.5px; font-weight: 700; color: #0f172a; }
+  .scenario-badge {
+    font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 6px;
+    background: #e2e8f0; color: #334155; white-space: nowrap;
+  }
+  .scenario-btn.running .scenario-badge { background: #f59e0b; color: #fff; }
+  .scenario-sub { font-size: 11.5px; color: var(--muted); margin-top: 5px; line-height: 1.45; }
+
+  /* DB Slot Table */
+  .sub-title { font-size: 12.5px; font-weight: 700; color: #334155; margin-bottom: 6px; }
+  .slot-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .slot-table th, .slot-table td {
+    text-align: left; padding: 7px 8px; border-bottom: 1px solid #f1f5f9;
+  }
+  .slot-table th { color: var(--muted); font-weight: 600; background: #f8fafc; }
+  .mono { font-family: Consolas, "Courier New", monospace; }
+  .slot-busy {
+    display: inline-block; padding: 2px 7px; border-radius: 6px;
+    background: #fef3c7; color: #92400e; font-weight: 700; font-size: 11px;
+  }
+  .slot-free {
+    display: inline-block; padding: 2px 7px; border-radius: 6px;
+    background: #dcfce7; color: #166534; font-weight: 600; font-size: 11px;
+  }
+
+  /* Center: Transcript & Delivery Verification */
+  .transcript-box {
+    border: 1.5px solid #cbd5e1; border-radius: 12px; padding: 14px;
+    background: linear-gradient(135deg, #f8fafc 0%, #ffffff 100%);
+  }
+  .transcript-box.completed { border-color: #22c55e; background: #f0fdf4; }
+  .transcript-label { font-size: 11.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; }
+  .transcript-text {
+    font-size: 22px; font-weight: 700; color: #0f172a; margin-top: 6px; min-height: 32px;
+    letter-spacing: 0.5px;
+  }
+  .play-bubble {
+    margin-top: 10px; padding: 9px 12px; border-radius: 9px;
+    background: var(--teal-bg); border: 1px solid #99f6e4; color: #115e59;
+    font-size: 13px; font-weight: 600; display: none;
+  }
+  .play-bubble.fallback { background: var(--amber-bg); border-color: #fcd34d; color: #92400e; }
+  .verify-strip {
+    display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px;
+  }
+  .v-chip {
+    font-size: 11.5px; font-weight: 600; padding: 4px 9px; border-radius: 7px;
+    background: #f1f5f9; color: #334155; border: 1px solid #e2e8f0;
+  }
+  .v-chip.ok { background: var(--green-bg); color: var(--green); border-color: #bbf7d0; }
+  .v-chip.warn { background: var(--amber-bg); color: var(--amber); border-color: #fde68a; }
+  .highlights-box {
+    margin-top: 10px; padding: 9px 12px; border-radius: 8px;
+    background: #eff6ff; border: 1px solid #bfdbfe; font-size: 12px; color: #1e3a8a;
+    display: none; line-height: 1.55;
+  }
+
+  /* Event Timeline */
+  .timeline {
+    flex: 1; min-height: 340px; max-height: 540px; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 8px; padding-right: 4px;
+  }
+  .ev-item {
+    border-left: 4px solid #94a3b8; background: #f8fafc;
+    border-radius: 0 8px 8px 0; padding: 8px 11px; font-size: 12.5px;
+  }
+  .ev-item.blue { border-left-color: var(--blue); background: #f8fbff; }
+  .ev-item.purple { border-left-color: var(--purple); background: var(--purple-bg); }
+  .ev-item.green { border-left-color: var(--green); background: var(--green-bg); }
+  .ev-item.amber { border-left-color: var(--amber); background: var(--amber-bg); }
+  .ev-item.red { border-left-color: var(--red); background: var(--red-bg); }
+  .ev-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .ev-title { font-weight: 700; color: #0f172a; font-size: 12.5px; }
+  .ev-time { font-size: 11px; color: var(--muted); }
+  .ev-body { font-size: 12px; color: #334155; margin-top: 3px; line-height: 1.45; }
+
+  /* Right: Kernel X-Ray (A & B Questions) */
+  .fsm-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  .fsm-node {
+    font-size: 11px; font-weight: 700; padding: 5px 8px; border-radius: 7px;
+    background: #f1f5f9; color: #64748b; border: 1px solid #e2e8f0;
+    transition: all 0.2s;
+  }
+  .fsm-node.active {
+    background: var(--blue); color: #fff; border-color: var(--blue);
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.2);
+  }
+  .fsm-node.active.done { background: var(--green); border-color: var(--green); box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.2); }
+  .fsm-node.active.warn { background: var(--amber); border-color: var(--amber); box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.2); }
+  .fsm-node.active.fail { background: var(--red); border-color: var(--red); }
+
+  .metrics-grid {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;
+  }
+  .metric-card {
+    background: #f8fafc; border: 1px solid var(--border); border-radius: 10px; padding: 9px 10px;
+  }
+  .metric-card.highlight-epoch { border-color: var(--purple); background: var(--purple-bg); }
+  .metric-card.highlight-bp { border-color: var(--red); background: var(--red-bg); }
+  .metric-label { font-size: 11px; color: var(--muted); font-weight: 600; }
+  .metric-val { font-size: 17px; font-weight: 700; color: #0f172a; margin-top: 3px; }
+  .metric-val.small { font-size: 12.5px; }
+
+  /* Pending[W] Slots Grid */
+  .pending-grid {
+    display: grid; grid-template-columns: repeat(5, 1fr); gap: 7px;
+  }
+  .p-slot {
+    border: 1.5px dashed #cbd5e1; border-radius: 9px; padding: 7px 4px;
+    text-align: center; background: #f8fafc; transition: all 0.2s;
+  }
+  .p-slot .s-idx { font-size: 10px; color: #94a3b8; }
+  .p-slot .s-seq { font-size: 13px; font-weight: 700; color: #64748b; margin-top: 2px; }
+  .p-slot .s-st { font-size: 10px; margin-top: 2px; color: #94a3b8; }
+
+  .p-slot.present {
+    border-style: solid; border-color: #f59e0b; background: #fef3c7;
+  }
+  .p-slot.present .s-seq { color: #92400e; }
+  .p-slot.present .s-st { color: #b45309; font-weight: 700; }
+
+  .p-slot.gap {
+    border-style: dashed; border-color: #ef4444; background: #fee2e2;
+    animation: pulseGap 1s infinite alternate;
+  }
+  .p-slot.gap .s-seq { color: #b91c1c; }
+  .p-slot.gap .s-st { color: #dc2626; font-weight: 700; }
+  @keyframes pulseGap {
+    from { transform: scale(1); }
+    to { transform: scale(1.04); }
+  }
+
+  /* RingBuffer Watermark */
+  .bar-track {
+    width: 100%; height: 18px; background: #e2e8f0; border-radius: 999px; overflow: hidden;
+    position: relative;
+  }
+  .bar-fill {
+    height: 100%; width: 0%; background: var(--green); transition: width 0.2s, background 0.2s;
+  }
+  .bar-fill.warn { background: var(--amber); }
+  .bar-fill.full { background: var(--red); }
+  .bar-meta {
+    display: flex; justify-content: space-between; font-size: 11.5px; color: var(--muted); margin-top: 5px;
+  }
+  .queue-chips {
+    display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; min-height: 24px;
+  }
+  .q-chip {
+    font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 6px;
+    background: #dcfce7; color: #166534; border: 1px solid #86efac;
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-title">
+    <h1>🎙️ 智能硬件语音流接入与 ASR 会话 · 实时内核演示台</h1>
+    <p>第 7 题可运行原型：后端复用真实 HTTP HMAC 鉴权 + WebSocket Bearer 握手 + 40 字节大端二进制帧 + SQLite 原子占槽</p>
+  </div>
+  <div class="topbar-actions">
+    <div id="wsStatus" class="ws-pill offline">
+      <span class="ws-dot"></span>
+      <span id="wsStatusText">连接 /ws/monitor 中...</span>
+    </div>
+    <button class="btn-reset" onclick="resetDashboard()">清空画布</button>
+  </div>
+</header>
+
+<main class="main">
+  <!-- LEFT COLUMN: Simulated Hardware Board + DB Slots -->
+  <section class="panel">
+    <div class="panel-header">
+      <h2>模拟硬件主板（一键演练）</h2>
+      <span class="tag">真实协议客户端</span>
+    </div>
+
+    <div id="scenarioList" class="scenario-list"></div>
+
+    <div style="margin-top: auto; padding-top: 8px; border-top: 1px solid #f1f5f9;">
+      <div class="sub-title">🗄️ 权威 DB 设备槽位表（device_slot）</div>
+      <table class="slot-table">
+        <thead>
+          <tr><th>deviceId</th><th>活跃轮次</th><th>ownerVer</th></tr>
+        </thead>
+        <tbody id="slotTableBody">
+          <tr><td colspan="3" style="color:#94a3b8;">等待同步...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- CENTER COLUMN: Live Recognition Result + Protocol Event Timeline -->
+  <section class="panel">
+    <div class="panel-header">
+      <h2>实时识别交付 &amp; 协议事件时间线</h2>
+      <span id="runningBadge" class="tag" style="background:#f1f5f9;color:#475569;">空闲待命</span>
+    </div>
+
+    <div id="transcriptBox" class="transcript-box">
+      <div class="transcript-label">流式 ASR 识别结果（Partial → Final 唯一落库）</div>
+      <div id="transcriptText" class="transcript-text" style="color:#94a3b8;">点击左侧任意场景按钮开始演练...</div>
+      <div id="playBubble" class="play-bubble"></div>
+      <div class="verify-strip">
+        <span id="chipAsrSeqs" class="v-chip mono">ASR 实收帧序: -</span>
+        <span id="chipDialogueCnt" class="v-chip">对话服务调用次数: -</span>
+        <span id="chipOutbox" class="v-chip">Outbox 状态: -</span>
+      </div>
+      <div id="highlightsBox" class="highlights-box"></div>
+    </div>
+
+    <div class="sub-title" style="margin-bottom:-4px;">📜 实时协议与服务端事件流</div>
+    <div id="timeline" class="timeline"></div>
+  </section>
+
+  <!-- RIGHT COLUMN: Permanent A/B Question Kernel X-Ray -->
+  <section class="panel">
+    <div class="panel-header">
+      <h2>A / B 问 · 服务端内核实时透视</h2>
+      <span class="tag" style="background:#fffbeb;color:#b45309;">常驻透视</span>
+    </div>
+
+    <!-- B Question: Turn State Machine -->
+    <div>
+      <div class="sub-title">B 问 · 轮次生命周期状态机（TurnState）</div>
+      <div class="fsm-row" id="fsmRow">
+        <span class="fsm-node" data-st="CREATED">CREATED</span>
+        <span class="fsm-node" data-st="STREAMING">STREAMING</span>
+        <span class="fsm-node" data-st="RECONNECTING">RECONNECTING</span>
+        <span class="fsm-node" data-st="FINALIZING">FINALIZING</span>
+        <span class="fsm-node" data-st="COMPLETED">COMPLETED</span>
+        <span class="fsm-node" data-st="FAILED">FAILED</span>
+        <span class="fsm-node" data-st="EXPIRED">EXPIRED</span>
+      </div>
+    </div>
+
+    <!-- Core Cursors & Fencing -->
+    <div>
+      <div class="sub-title">核心双游标与连接代次（TurnContext）</div>
+      <div class="metrics-grid">
+        <div class="metric-card">
+          <div class="metric-label">turnId (UUIDv7)</div>
+          <div id="mTurnId" class="metric-val small mono">-</div>
+        </div>
+        <div id="cardEpoch" class="metric-card">
+          <div class="metric-label">epoch (连接代次)</div>
+          <div id="mEpoch" class="metric-val mono">-</div>
+        </div>
+        <div id="cardRwnd" class="metric-card">
+          <div class="metric-label">rwnd (剩余窗口)</div>
+          <div id="mRwnd" class="metric-val mono">-</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label" style="color:#15803d;">sentSeq (已送ASR)</div>
+          <div id="mSentSeq" class="metric-val mono" style="color:#15803d;">-</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label" style="color:#1d4ed8;">nextSeq (断点游标)</div>
+          <div id="mNextSeq" class="metric-val mono" style="color:#1d4ed8;">-</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">ackSeq (累计确认)</div>
+          <div id="mAckSeq" class="metric-val mono">-</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- A Question: Pending[W] Reordering Window -->
+    <div>
+      <div class="sub-title">A 问 · 定长乱序暂存窗 Pending[W=10]（O(1) 槽位数组）</div>
+      <div id="pendingGrid" class="pending-grid"></div>
+    </div>
+
+    <!-- A Question: RingBuffer[B] Queue Watermark -->
+    <div>
+      <div class="sub-title">A 问 · 有界环形队列 RingBuffer[B]（O(1) + 背压水位）</div>
+      <div class="bar-track">
+        <div id="queueBarFill" class="bar-fill"></div>
+      </div>
+      <div class="bar-meta">
+        <span id="queueBarLabel">队列占用：0 / 100</span>
+        <span id="queueBpLabel" style="font-weight:700;color:#16a34a;">流控正常</span>
+      </div>
+      <div id="queueChips" class="queue-chips"></div>
+    </div>
+  </section>
+</main>
+
+<script>
+  const state = {
+    ws: null,
+    running: false,
+    scenarios: [],
+    lastTurn: null,
+  };
+
+  function fmtTime(ts) {
+    const d = new Date((ts || Date.now() / 1000) * 1000);
+    return d.toTimeString().slice(0, 8) + "." + String(d.getMilliseconds()).padStart(3, "0");
+  }
+
+  function escapeHtml(val) {
+    return String(val ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function renderPendingEmpty() {
+    const grid = document.getElementById("pendingGrid");
+    grid.innerHTML = "";
+    for (let i = 0; i < 10; i++) {
+      const div = document.createElement("div");
+      div.className = "p-slot";
+      div.innerHTML = `<div class="s-idx">槽 #${i}</div><div class="s-seq mono">${i}</div><div class="s-st">空</div>`;
+      grid.appendChild(div);
+    }
+  }
+
+  function renderTurnSnapshot(snap) {
+    if (!snap || !snap.turnId) return;
+    state.lastTurn = snap;
+
+    // State machine highlight
+    document.querySelectorAll("#fsmRow .fsm-node").forEach(el => {
+      el.className = "fsm-node";
+      if (el.dataset.st === snap.state) {
+        el.classList.add("active");
+        if (snap.state === "COMPLETED") el.classList.add("done");
+        else if (snap.state === "RECONNECTING" || snap.state === "FINALIZING") el.classList.add("warn");
+        else if (snap.state === "FAILED" || snap.state === "EXPIRED") el.classList.add("fail");
+      }
+    });
+
+    // Core metrics
+    document.getElementById("mTurnId").textContent = snap.turnShortId || snap.turnId.slice(0, 8);
+    document.getElementById("mEpoch").textContent = snap.epoch ?? "-";
+    document.getElementById("mRwnd").textContent = snap.rwnd ?? "-";
+    document.getElementById("mSentSeq").textContent = snap.sentSeq ?? "-";
+    document.getElementById("mNextSeq").textContent = snap.nextSeq ?? "-";
+    document.getElementById("mAckSeq").textContent = snap.ackSeq ?? "-";
+
+    const cardEpoch = document.getElementById("cardEpoch");
+    cardEpoch.className = "metric-card" + ((snap.epoch || 1) > 1 ? " highlight-epoch" : "");
+    const cardRwnd = document.getElementById("cardRwnd");
+    cardRwnd.className = "metric-card" + (snap.backpressureActive || snap.rwnd === 0 ? " highlight-bp" : "");
+
+    // Pending[W] slots
+    const grid = document.getElementById("pendingGrid");
+    if (Array.isArray(snap.pendingSlots)) {
+      const presentSeqs = snap.pendingSlots.filter(s => s.present).map(s => s.expectedSeq);
+      const maxPresent = presentSeqs.length > 0 ? Math.max(...presentSeqs) : -1;
+      const isBackpressure = Boolean(snap.backpressureActive);
+      grid.innerHTML = "";
+      snap.pendingSlots.forEach(s => {
+        const div = document.createElement("div");
+        let cls = "p-slot";
+        let stText = "空";
+        if (s.present) {
+          cls += " present";
+          stText = s.isLast ? "末帧暂存" : "乱序暂存";
+        } else if (!isBackpressure && maxPresent > s.expectedSeq) {
+          cls += " gap";
+          stText = "缺包 NACK!";
+        }
+        div.className = cls;
+        div.innerHTML = `<div class="s-idx">槽 #${s.slotIndex}</div><div class="s-seq mono">seq=${s.expectedSeq}</div><div class="s-st">${stText}</div>`;
+        grid.appendChild(div);
+      });
+    }
+
+    // RingBuffer[B] watermark
+    const qSize = snap.queueSize ?? 0;
+    const qCap = snap.queueCapacity || 100;
+    const pct = Math.min(100, Math.round((qSize / qCap) * 100));
+    const fill = document.getElementById("queueBarFill");
+    fill.style.width = pct + "%";
+    fill.className = "bar-fill" + (pct >= 100 || snap.backpressureActive ? " full" : (pct >= 60 ? " warn" : ""));
+    document.getElementById("queueBarLabel").textContent = `队列占用：${qSize} / ${qCap} (${pct}%)`;
+    const bpEl = document.getElementById("queueBpLabel");
+    if (snap.backpressureActive || snap.rwnd === 0) {
+      bpEl.textContent = "🚨 rwnd=0 背压暂停上行！";
+      bpEl.style.color = "#dc2626";
+    } else {
+      bpEl.textContent = "✓ 流控正常";
+      bpEl.style.color = "#16a34a";
+    }
+
+    const chips = document.getElementById("queueChips");
+    const seqs = snap.queueSeqs || [];
+    chips.innerHTML = seqs.length
+      ? seqs.map(s => `<span class="q-chip mono">seq=${s}</span>`).join("")
+      : `<span style="font-size:11px;color:#94a3b8;">当前队列为空（已全部送入 ASR）</span>`;
+
+    // Transcript preview
+    const tBox = document.getElementById("transcriptBox");
+    const tText = document.getElementById("transcriptText");
+    if (snap.finalText) {
+      tBox.classList.add("completed");
+      tText.style.color = "#14532d";
+      tText.textContent = snap.finalText;
+    } else if (snap.partialText) {
+      tBox.classList.remove("completed");
+      tText.style.color = "#1e293b";
+      tText.textContent = snap.partialText + " ▌";
+    }
+  }
+
+  async function refreshSlots() {
+    try {
+      const resp = await fetch("/debug/state");
+      const data = await resp.json();
+      renderSlots(data.slots || []);
+    } catch {}
+  }
+
+  function renderSlots(slots) {
+    const tbody = document.getElementById("slotTableBody");
+    if (!slots.length) {
+      tbody.innerHTML = `<tr><td colspan="3" style="color:#94a3b8;">暂无注册设备</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = slots.map(s => {
+      const tid = String(s.active_turn_id || "");
+      const badge = tid
+        ? `<span class="slot-busy mono">${escapeHtml(tid.slice(0, 6))}..${escapeHtml(tid.slice(-4))}</span>`
+        : `<span class="slot-free">空闲</span>`;
+      return `<tr><td class="mono">${escapeHtml(s.device_id)}</td><td>${badge}</td><td class="mono">v${escapeHtml(s.owner_version)}</td></tr>`;
+    }).join("");
+  }
+
+  function appendEvent(color, title, body, ts) {
+    const tl = document.getElementById("timeline");
+    const item = document.createElement("div");
+    item.className = `ev-item ${color}`;
+    item.innerHTML = `
+      <div class="ev-head">
+        <span class="ev-title">${escapeHtml(title)}</span>
+        <span class="ev-time mono">${escapeHtml(fmtTime(ts))}</span>
+      </div>
+      <div class="ev-body">${escapeHtml(body)}</div>
+    `;
+    tl.appendChild(item);
+    tl.scrollTop = tl.scrollHeight;
+  }
+
+  function handleMonitorEvent(msg) {
+    if (msg.type === "MONITOR_SNAPSHOT") {
+      if (msg.state && msg.state.slots) renderSlots(msg.state.slots);
+      if (msg.state && msg.state.activeTurns) {
+        const turns = Object.values(msg.state.activeTurns);
+        if (turns.length > 0) renderTurnSnapshot(turns[turns.length - 1]);
+      }
+      if (Array.isArray(msg.history) && msg.history.length > 0) {
+        document.getElementById("timeline").innerHTML = "";
+        msg.history.forEach(ev => handleMonitorEvent(ev));
+      }
+      return;
+    }
+    if (msg.type !== "MONITOR_EVENT") return;
+
+    const ev = msg.event;
+    const d = msg.data || {};
+    const ts = msg.ts;
+
+    if (d.turnId && d.pendingSlots) {
+      renderTurnSnapshot(d);
+    }
+
+    switch (ev) {
+      case "MONITOR_RESET":
+        clearUI();
+        if (d.state && d.state.slots) renderSlots(d.state.slots);
+        break;
+      case "DEMO_STARTED":
+        clearTurnCards();
+        appendEvent("blue", `▶️ 启动演练场景：${d.scenario}`, "后端真实硬件模拟器开始执行全流程...", ts);
+        break;
+      case "DEMO_STEP": {
+        const col = d.level === "danger" ? "red" : d.level === "warn" ? "amber" : d.level === "success" ? "green" : "blue";
+        appendEvent(col, `【演练步骤】${d.title}`, d.detail, ts);
+        break;
+      }
+      case "AUTH_SUCCEEDED":
+        appendEvent("purple", "🔐 HTTPS 开机鉴权通过", `设备 ${d.deviceId} (${d.sn}) 校验 HMAC + nonce 成功，已签发短期 JWT`, ts);
+        break;
+      case "TURN_CREATED":
+        appendEvent("blue", "🟢 START 占槽创建轮次", `turnId=${d.turnShortId}, epoch=${d.epoch}, ownerVersion=v${d.ownerVersion}`, ts);
+        refreshSlots();
+        break;
+      case "START_REJECTED_BUSY":
+        appendEvent("red", "🚫 并发 START 被拒绝 (DEVICE_BUSY)", `设备 ${d.deviceId} 正在进行轮次 ${String(d.activeTurnId).slice(0, 8)}...，拒绝新请求 ${d.requestId}`, ts);
+        break;
+      case "START_IDEMPOTENT_HIT":
+        appendEvent("amber", "🔁 START 同 requestId 幂等恢复", `安全命中原 turnId=${d.turnShortId}，当前连接代次 epoch=${d.epoch}，nextSeq=${d.nextSeq}`, ts);
+        break;
+      case "FRAME_ACCEPTED":
+        appendEvent("blue", `📦 接收顺序帧 seq=${d.receivedSeq}`, `连续推进 ${d.pushed} 帧 → nextSeq=${d.nextSeq}, ackSeq=${d.ackSeq}, rwnd=${d.rwnd}`, ts);
+        break;
+      case "DUPLICATE_FRAME_DROPPED":
+        appendEvent("amber", `♻️ 重复帧 seq=${d.droppedSeq} 已丢弃`, `因 seq < nextSeq(${d.nextSeq}) 直接去重并回复累计 ACK`, ts);
+        break;
+      case "FRAME_OUT_OF_ORDER":
+        appendEvent("amber", `⚠️ 检测到乱序/缺包 (收到 seq=${d.receivedSeq})`, `暂存 Pending[W]，立即发 NACK 催补缺口（当前 nextSeq=${d.nextSeq}）`, ts);
+        break;
+      case "FRAME_BACKPRESSURE":
+        appendEvent("red", `🚨 触发队列背压 (收到 seq=${d.receivedSeq})`, `RingBuffer 已满 → 下发 rwnd=0 通知设备暂停，且 missingRanges=[] 绝不误发 NACK！`, ts);
+        break;
+      case "BACKPRESSURE_RELEASED":
+        appendEvent("green", "▶️ 背压解除，低水位自动唤醒上行", `队列已排空至低水位，主动推送 ACK(rwnd=${d.rwnd}) 恢复发送`, ts);
+        break;
+      case "TURN_RECONNECTING":
+        appendEvent("amber", "⚡ 连接断开，进入 RECONNECTING 宽限期", `保留原 ASR 流与内存缓冲等待设备重连（sentSeq=${d.sentSeq}, nextSeq=${d.nextSeq}）`, ts);
+        break;
+      case "TURN_RESUMED":
+        appendEvent("purple", `🔌 RESUME 接管成功：epoch → ${d.epoch}`, `返回权威断点 nextSeq=${d.nextSeq}（设备上报 lastAckSeq=${d.clientLastAckSeq}）`, ts);
+        break;
+      case "STALE_EPOCH_REJECTED":
+        appendEvent("red", `🛡️ 拦截旧连接幽灵包 STALE_EPOCH`, `收到过期 epoch=${d.gotEpoch}（当前活跃 epoch=${d.expectedEpoch}）的帧 seq=${d.seq}，直接拒绝丢弃！`, ts);
+        break;
+      case "ASR_PARTIAL":
+        appendEvent("blue", `🗣️ 流式 ASR 中间结果 (sentSeq=${d.sentSeq})`, `「${d.partialText}」`, ts);
+        break;
+      case "TURN_COMPLETED":
+        appendEvent("green", "✅ 最终识别文本原子落库 & 直推 RESULT", `最终全文：「${d.finalText}」，设备槽位已释放`, ts);
+        refreshSlots();
+        break;
+      case "DIALOGUE_DELIVERED": {
+        appendEvent("green", "🔊 己方适配器调对话服务成功 → 下发 PLAY", `commandId=${d.commandId}，播报：「${d.replyText}」`, ts);
+        const pb = document.getElementById("playBubble");
+        pb.style.display = "block";
+        pb.className = "play-bubble";
+        pb.textContent = `🔊 下发播报 PLAY：${d.replyText}`;
+        break;
+      }
+      case "DIALOGUE_UNKNOWN_STOPLOSS": {
+        appendEvent("red", "🛡️ 无幂等对话服务超时 → 己方标 UNKNOWN 止损", "停止自动重试避免双倍执行，下发兜底语音提示", ts);
+        const pb = document.getElementById("playBubble");
+        pb.style.display = "block";
+        pb.className = "play-bubble fallback";
+        pb.textContent = "⚠️ 兜底播报 PLAY（Outbox=UNKNOWN 止损）：操作正在确认中，请稍后在 App 查看结果。";
+        break;
+      }
+      case "DEMO_FINISHED":
+        renderSummary(d);
+        refreshSlots();
+        break;
+      case "DEMO_FAILED":
+        appendEvent("red", "❌ 演练异常中止", d.error || "unknown error", ts);
+        break;
+    }
+  }
+
+  function renderSummary(s) {
+    const seqEl = document.getElementById("chipAsrSeqs");
+    seqEl.textContent = `ASR 实收帧序: [${(s.asrReceivedSeqs || []).join(", ")}]`;
+    seqEl.className = "v-chip mono " + (s.passed ? "ok" : "warn");
+
+    const cntEl = document.getElementById("chipDialogueCnt");
+    cntEl.textContent = `外部对话调用次数: ${s.dialogueCallCount}`;
+    cntEl.className = "v-chip " + (s.dialogueCallCount === 1 ? "ok" : "warn");
+
+    const obEl = document.getElementById("chipOutbox");
+    obEl.textContent = `Outbox 状态: ${s.outboxStatus || "-"}`;
+    obEl.className = "v-chip " + (s.outboxStatus === "DELIVERED" ? "ok" : "warn");
+
+    const hl = document.getElementById("highlightsBox");
+    if (s.highlights && s.highlights.length) {
+      hl.style.display = "block";
+      hl.innerHTML = `<strong>${s.passed ? "✅ 场景验收通过" : "⚠️ 场景完成"}：</strong><br/>` + s.highlights.map(x => `• ${escapeHtml(x)}`).join("<br/>");
+    }
+  }
+
+  function clearTurnCards() {
+    document.getElementById("transcriptBox").classList.remove("completed");
+    const tText = document.getElementById("transcriptText");
+    tText.style.color = "#64748b";
+    tText.textContent = "等待首帧音频到达...";
+    document.getElementById("playBubble").style.display = "none";
+    document.getElementById("highlightsBox").style.display = "none";
+    document.getElementById("chipAsrSeqs").textContent = "ASR 实收帧序: 进行中...";
+    document.getElementById("chipAsrSeqs").className = "v-chip mono";
+    document.getElementById("chipDialogueCnt").textContent = "外部对话调用次数: 0";
+    document.getElementById("chipDialogueCnt").className = "v-chip";
+    document.getElementById("chipOutbox").textContent = "Outbox 状态: -";
+    document.getElementById("chipOutbox").className = "v-chip";
+  }
+
+  function resetKernelPanel() {
+    document.querySelectorAll("#fsmRow .fsm-node").forEach(el => { el.className = "fsm-node"; });
+    ["mTurnId", "mEpoch", "mRwnd", "mSentSeq", "mNextSeq", "mAckSeq"].forEach(id => {
+      document.getElementById(id).textContent = "-";
+    });
+    document.getElementById("cardEpoch").className = "metric-card";
+    document.getElementById("cardRwnd").className = "metric-card";
+    const fill = document.getElementById("queueBarFill");
+    fill.style.width = "0%";
+    fill.className = "bar-fill";
+    document.getElementById("queueBarLabel").textContent = "队列占用：0 / 100 (0%)";
+    const bpEl = document.getElementById("queueBpLabel");
+    bpEl.textContent = "✓ 流控正常";
+    bpEl.style.color = "#16a34a";
+    document.getElementById("queueChips").innerHTML = `<span style="font-size:11px;color:#94a3b8;">当前队列为空</span>`;
+    renderPendingEmpty();
+  }
+
+  function clearUI() {
+    document.getElementById("timeline").innerHTML = "";
+    clearTurnCards();
+    resetKernelPanel();
+    document.getElementById("transcriptText").textContent = "点击左侧任意场景按钮开始演练...";
+    const badge = document.getElementById("runningBadge");
+    badge.textContent = "空闲待命";
+    badge.style.background = "#f1f5f9";
+    badge.style.color = "#475569";
+  }
+
+  async function resetDashboard() {
+    if (state.running) return;
+    await fetch("/api/demo/reset", { method: "POST" });
+    clearUI();
+  }
+
+  async function runScenario(id) {
+    if (state.running) return;
+    state.running = true;
+    let ok = false;
+    updateButtons(id);
+    document.getElementById("timeline").innerHTML = "";
+    resetKernelPanel();
+    const badge = document.getElementById("runningBadge");
+    badge.textContent = "演练运行中...";
+    badge.style.background = "#fef3c7";
+    badge.style.color = "#b45309";
+
+    try {
+      const resp = await fetch(`/api/demo/${id}`, { method: "POST" });
+      const rawText = await resp.text();
+      let payload = null;
+      try { payload = JSON.parse(rawText); } catch {}
+      if (!resp.ok) {
+        const msg = payload ? (payload.message || payload.detail || JSON.stringify(payload)) : (rawText || `HTTP ${resp.status}`);
+        appendEvent("red", `触发失败 (HTTP ${resp.status})`, msg);
+      } else {
+        ok = Boolean(payload && payload.passed !== false);
+      }
+    } catch (e) {
+      appendEvent("red", "网络错误", String(e));
+    } finally {
+      state.running = false;
+      updateButtons(null);
+      if (ok) {
+        badge.textContent = "演练完成";
+        badge.style.background = "#dcfce7";
+        badge.style.color = "#15803d";
+      } else {
+        badge.textContent = "演练失败";
+        badge.style.background = "#fee2e2";
+        badge.style.color = "#dc2626";
+      }
+    }
+  }
+
+  function updateButtons(activeId) {
+    document.querySelectorAll(".scenario-btn").forEach(btn => {
+      const sid = btn.dataset.id;
+      btn.disabled = Boolean(activeId);
+      btn.classList.toggle("running", sid === activeId);
+    });
+  }
+
+  async function loadScenarios() {
+    const resp = await fetch("/api/demo/scenarios");
+    const data = await resp.json();
+    state.scenarios = data.scenarios || [];
+    const list = document.getElementById("scenarioList");
+    list.innerHTML = state.scenarios.map(s => `
+      <button class="scenario-btn" data-id="${s.id}" onclick="runScenario('${s.id}')">
+        <div class="scenario-top">
+          <span class="scenario-title">${s.title}</span>
+          <span class="scenario-badge">${s.badge}</span>
+        </div>
+        <div class="scenario-sub">${s.subtitle}</div>
+      </button>
+    `).join("");
+  }
+
+  function connectMonitor() {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${proto}//${location.host}/ws/monitor`);
+    state.ws = ws;
+    ws.onopen = () => {
+      const pill = document.getElementById("wsStatus");
+      pill.classList.remove("offline");
+      document.getElementById("wsStatusText").textContent = "/ws/monitor 实时透视已连接";
+    };
+    ws.onmessage = (e) => {
+      try { handleMonitorEvent(JSON.parse(e.data)); } catch {}
+    };
+    ws.onclose = () => {
+      const pill = document.getElementById("wsStatus");
+      pill.classList.add("offline");
+      document.getElementById("wsStatusText").textContent = "监控连接断开，重连中...";
+      setTimeout(connectMonitor, 1500);
+    };
+  }
+
+  renderPendingEmpty();
+  loadScenarios();
+  refreshSlots();
+  connectMonitor();
+</script>
+</body>
+</html>
