@@ -13,14 +13,14 @@ prototype/
 │   ├── buffers.py                  # 定长乱序窗 PendingWindow[W] + 有界 RingBuffer[B] + TTL 缓存
 │   ├── store.py                    # SQLite（默认 :memory:，文件库开启 WAL + BEGIN IMMEDIATE）槽位互斥、唯一落库与 Outbox 原子领取
 │   ├── asr_and_dialogue.py         # Mock 流式 ASR 引擎 + 己方投递适配器 (Fast-Path / 原子领取 / UNKNOWN 止损) + Mock 对话服务
-│   ├── turn_manager.py             # 单轮状态机、合并延迟 ACK、rwnd 背压、VAD 截止、残缺超时防误投、RESUME 与在途 PLAY 路由
+│   ├── turn_manager.py             # 单轮状态机、合并延迟 ACK、rwnd 背压、VAD 截止、空闲与残缺超时防误投、ASR 超时熔断、RESUME 与在途 PLAY 路由
 │   ├── app.py                      # FastAPI 服务：首页演示台、/api/demo/*、/v1/devices/auth、/v1/voice、/ws/monitor
 │   ├── demo_runner.py              # 5 个一键演练场景后端驱动器（复用模拟硬件协议客户端）
 │   ├── device_client.py            # 本地 HTTP + WebSocket 硬件模拟器客户端（pytest 与演示台共用）
 │   └── static/
 │       └── index.html              # 零依赖原生三栏可视化演示台（含 A/B 问内核实时透视）
 └── tests/
-    └── test_voice_gateway.py       # 单元测试 + 验收场景 + 边界回归测试（共 21 项） + 5 场景演示台端到端测试
+    └── test_voice_gateway.py       # 单元测试 + 验收场景 + 边界回归测试（共 25 项） + 5 场景演示台端到端测试
 ```
 
 ## 验证范围与原型边界

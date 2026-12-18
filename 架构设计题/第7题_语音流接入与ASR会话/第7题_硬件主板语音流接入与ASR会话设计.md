@@ -24,11 +24,11 @@
 * **第一步：开机鉴权换票（`POST /v1/devices/auth`）**
   设备携带 `deviceId`、`sn`、当前时间戳 `timestamp`、随机串 `nonce` 和签名 `signature`（将请求方法、路径和上述字段用换行符拼接后，用 `deviceSecret` 计算 HMAC-SHA256）。服务端按顺序校验 4 步：
   1. **核对时间差**：先检查时间差是否在 `±5 分钟` 内。针对没有电池的硬件主板，如果开机时钟偏移，返回 `401 CLOCK_SKEW` 并在响应头附带服务器时间 `X-Server-Time`，设备校时后重新签名请求。
-  2. **核对硬件档案并验签**：按 `deviceId` 查设备表，确认 `sn` 一致、设备未被禁用且密钥版本有效，然后验签；任一项失败统一返回 `401 AUTH_FAILED`，不暴露具体是哪个字段错了。
-  3. **防重放**：验签通过后，再把 `(deviceId, nonce)` 写入缓存保留 11 分钟（覆盖 `±5 分钟` 窗口并留余量），重复提交直接返回 `401 NONCE_REPLAYED`。
-  4. **签发短期令牌**：返回有效期 30 分钟的 JWT `token`（包含 `deviceId`、密钥版本 `kv` 和过期时间）以及 WebSocket 接入地址。
+  2. **核对硬件档案并验签**：按 `deviceId` 查设备表，确认 `sn` 一致、设备未被禁用，然后用恒定时间比较验签；任一项失败统一返回 `401 AUTH_FAILED`，不暴露具体是哪个字段错了。
+  3. **防重放**：验签通过后，再把 `(deviceId, nonce)` **原子写入缓存（`SET NX EX`）**保留 11 分钟（覆盖 `±5 分钟` 窗口并留余量，防止并发同 `nonce` 穿透），重复提交直接返回 `401 NONCE_REPLAYED`。
+  4. **签发短期令牌**：返回有效期 30 分钟的 JWT `token`（包含 `deviceId`、当前密钥版本 `kv` 和过期时间）、`expiresIn: 1800` 以及 WebSocket 接入地址。
 * **第二步：长连接建连与续期（`WSS /v1/voice`）**
-  * 握手时在请求头带 `Authorization: Bearer <token>`，服务端验证签名、过期时间和设备状态后，把可信的 `deviceId` 绑定到这条连接上（后续消息一律以连接绑定的 `deviceId` 为准）。
+  * 握手时在请求头带 `Authorization: Bearer <token>`，服务端验证签名、过期时间、设备未禁用且令牌中的密钥版本 `kv` 与设备表一致后，把可信的 `deviceId` 绑定到这条连接上（后续消息一律以连接绑定的 `deviceId` 为准）。
   * **说话中途不踢断**：设备在 Token 过期前 5 分钟重新调用开机鉴权接口换新票，再通过当前 WebSocket 发一条 `{"type":"AUTH_REFRESH","token":"<newToken>"}` 原地更新过期时间；如果真的过期未续或设备被吊销，服务端在收到下次 `START` 时拒绝并返回 `TOKEN_EXPIRED` / `DEVICE_REVOKED`。
 
 ### 1.2 一次“说话轮次”用什么 ID 标识？
@@ -95,8 +95,8 @@
 |---|---|---|---|
 | 设备 → 云端 | `START` / `RESUME` / `END` / `CANCEL` / `AUTH_REFRESH` / `PING` | `requestId`、`turnId`、`lastSeq`、`lastAckSeq?`、`token` | 建轮次、重连恢复、结束、取消、续期、心跳 |
 | 云端 → 设备 | `START_ACK` | 活跃轮次：`sessionId, turnId, epoch, nextSeq, rwnd, maxUtteranceMs`；已结束重试：`sessionId, turnId, status, finalText` | 确认新建轮次或同 `requestId` 幂等返回（不含 `missingRanges`） |
-| 云端 → 设备 | `RESUME_ACK` | `turnId, epoch, nextSeq, rwnd, missingRanges` | 确认接管原轮次，告知断点、队列余量和服务端已知缺口 |
-| 云端 → 设备 | `ACK` / `PARTIAL` / `RESULT` / `PLAY` / `STOP_UPLOAD` / `ERROR` | 确认号与缺口 / 中间文本 / 最终文本（含 `playPending?`、`truncated?`） / 播报指令（含 `commandId`） / 停发通知（含 `cutoffSeq`） / 错误码 | 进度确认、实时展示、最终结果、语音播报、提前停发、报错 |
+| 云端 → 设备 | `RESUME_ACK` | `turnId, epoch, nextSeq, rwnd, missingRanges, finalizing?` | 确认接管原轮次，告知断点、队列余量、服务端已知缺口（若已在收尾则附带 `finalizing=true`） |
+| 云端 → 设备 | `ACK` / `PARTIAL` / `RESULT` / `PLAY` / `STOP_UPLOAD` / `AUTH_REFRESH_ACK` / `PONG` / `ERROR` | 确认号与缺口 / 中间文本 / 最终文本（含 `playPending?`、`truncated?`） / 播报指令（含 `commandId`） / 停发通知（含 `cutoffSeq`） / 续期确认 / 心跳回包 / 错误码 | 进度确认、实时展示、最终结果、语音播报、提前停发、续期确认、心跳、报错 |
 
 ---
 
@@ -122,10 +122,11 @@
 
 > **为什么不能只重传 `missingRanges`？** 因为 `missingRanges` 只包含服务端**已知的内部缺口**。比如设备发到 6，服务端只收到 `0, 1, 3, 4` 且没收到结束标记，此时服务端只知道缺 `2`，根本不知道 `5, 6` 也丢了。所以主方案直接让设备从 `nextSeq` 重传到最高已发帧，服务端对 `3, 4` 自动去重，简单且不会漏掉尾巴。
 
-### 3.3 三种特殊断网边界
-* **文字已经识别完，但播报指令还没收到就断网**：收到 `RESUME` 发现轮次已 `COMPLETED`，直接补发已保存的 `RESULT`，绝不重新识别或重新调对话服务。同时查投递表：回复已生成就一并补发带原 `commandId` 的 `PLAY`（设备按 `commandId` 去重播报）；如果回复还在生成中（`PENDING`/`IN_FLIGHT`），服务端把这条新连接登记为接收播报的目标并再查一次状态防漏推，同时在 `RESULT` 里标记 `playPending=true`，回复一生成就立刻沿新连接发给设备。
-* **原节点宕机或原 ASR 流断了**：原识别上下文已经丢失，默认直接结束本轮返回 `TURN_STREAM_LOST` 提示用户重说，绝不把残缺音频喂给新流。
-* **超过 5 秒宽限期，或存在缺帧/断连没确认结束就到了 30 秒上限**：直接按超时结束（`TURN_EXPIRED`）并释放资源，**不保存结果、不调对话服务**。
+### 3.3 四种特殊断网边界
+* **正在收尾（`FINALIZING`）时断网重连**：输入音频早已收齐并锁死截止号，`RESUME` 接管新连接、返回 `RESUME_ACK(finalizing=true)` 并附发 `STOP_UPLOAD` 让设备无需再补传，随后沿新连接推送 `RESULT` 和 `PLAY`。
+* **文字已经识别完，但播报指令还没收到就断网**：收到 `RESUME` 发现轮次已 `COMPLETED`，直接补发已保存的 `RESULT`，绝不重新识别或重新调对话服务。同时查投递表：回复已生成就一并补发带原 `commandId` 的 `PLAY`（设备按 `commandId` 去重播报）；如果回复还在生成中（`PENDING`/`IN_FLIGHT`），服务端把这条新连接登记为接收播报的目标并再查一次状态防漏推（多节点部署时通过设备级连接路由投递），同时在 `RESULT` 里标记 `playPending=true`，回复一生成就立刻沿新连接发给设备。
+* **原节点宕机或原 ASR 流断了**：原识别上下文已经丢失，默认直接结束本轮、**核对版本号立即释放设备槽位**并返回 `TURN_STREAM_LOST` 提示用户重说（确保用户重说时不会被旧槽位拦成 `DEVICE_BUSY`），绝不把残缺音频喂给新流。
+* **超过 5 秒宽限期，或存在缺帧/中途停流空闲/断连没确认结束就到了 30 秒上限**：直接按超时结束（`TURN_EXPIRED`）并释放资源，**不保存结果、不调对话服务**。
 
 ---
 
@@ -181,10 +182,10 @@ stateDiagram-v2
     RECONNECTING --> FAILED: 宽限期内 ASR 断开
     RECONNECTING --> EXPIRED: 5s 宽限超时 / 达 30s 上限
     STREAMING --> FAILED: 缺帧超时 / 取消 / ASR 异常
-    STREAMING --> EXPIRED: 仍有缺帧时达 30s 上限
+    STREAMING --> EXPIRED: 缺帧/中途停流空闲超时 / 达 30s 上限
     STREAMING --> FINALIZING: 末帧收齐 / 静音判停 / 连续无缺帧达 30s 截断
     FINALIZING --> COMPLETED: 汇总最终文本并落库
-    FINALIZING --> FAILED: 识别超时 / 流异常
+    FINALIZING --> FAILED: 取消 / 识别超时 / 流异常
     COMPLETED --> [*]
     FAILED --> [*]
     EXPIRED --> [*]
@@ -195,8 +196,8 @@ stateDiagram-v2
 2. **排序推送与合并确认**：每帧经过乱序数组排好序后进入环形队列，后台单个写入协程按序写给 ASR 并推进 `sentSeq`，每 5 帧或 100ms 合并回一次带 `rwnd` 的 `ACK`。
 3. **实时回推中间文字**：收到 ASR 异步返回的中间识别结果或已定稿分段，核对 `attemptId` 无误后暂存分段，并实时回推设备。
 4. **准确判定说完，锁死截止位置**：
-   * 云端静音检测（VAD）按**实际连续收到的音频帧数 × 20ms** 来累加静音时长，断网卡顿时不会把“没收到数据”误当成用户不说话；断连宽限（5s）、缺口等待（1.5s）和整轮最长时长（30s）由服务端自身计时控制。
-   * 3 种收尾条件严格区分：① 收到末帧但前面还有缺口时保持 `STREAMING` 继续等补齐，直到 `nextSeq == lastSeq + 1` 才收尾；② VAD 判定说完时，立刻锁死截止帧号 `cutoffSeq`、**清空乱序区里大于 `cutoffSeq` 的帧**，并**主动下发 `STOP_UPLOAD` 通知设备停发**；③ 触及 30s 上限时，若还在断连或有缺帧，直接标 `EXPIRED` 提示重说且不调对话服务；只有在连续无缺帧说话时才按业务约定在当前位置截断，发 `STOP_UPLOAD` 并在最终结果里标注 `truncated: true`。
+   * 云端静音检测（VAD）按**实际连续收到的音频帧数 × 20ms** 来累加静音时长，断网卡顿时不会把“没收到数据”误当成用户不说话；断连宽限（5s）、缺口等待（1.5s）、**帧流空闲超时（如连续 3~5 秒无新音频帧且未触发限速）**和整轮最长时长（30s）由服务端自身计时控制。
+   * 3 种收尾条件严格区分：① 收到末帧但前面还有缺口时保持 `STREAMING` 继续等补齐，直到 `nextSeq == lastSeq + 1` 才收尾；② VAD 判定说完时，立刻锁死截止帧号 `cutoffSeq`、**清空乱序区里大于 `cutoffSeq` 的帧**，并**主动下发 `STOP_UPLOAD` 通知设备停发**；③ 中途突然停流（如尾包全丢但 TCP 未断）触发帧流空闲超时，或断连/有缺帧时触及 30s 上限，一律直接标 `EXPIRED` 提示重说且绝不调对话服务；只有在**持续有新帧进来且无缺帧**的正常说话触及 30s 上限时，才按业务约定在当前位置截断，发 `STOP_UPLOAD` 并在最终结果里标注 `truncated: true`。
 5. **只排空截止位置内的音频并结束输入**：进入 `FINALIZING` 后停止从乱序区搬新帧；后台写入协程只把队列里 `seq <= cutoffSeq` 的帧写完，然后发结束信号（EOF）并开启识别收尾超时保护。
 6. **核对归属并拼出最终文本**：ASR 流结束后，核对 `turnId`、`attemptId` 和槽位版本号，按序拼接所有定稿分段。如果是空语音，同样正常完成、释放槽位并回推空 `RESULT`，但**不写投递表、不调用对话服务**。
 7. **单事务落库、立刻推文字并异步调对话服务**：一个数据库事务里完成三件事——① 按 `turnId` 唯一保存最终文本；② 非空文本写入一条待投递记录；③ 核对版本号释放设备槽位。提交后立刻给硬件推送最终文字 `RESULT`（并登记当前连接为播报目标），随后异步触发对话服务调用并下发播报指令 `PLAY`。
@@ -252,5 +253,5 @@ sequenceDiagram
 
 ## 附：扩展与可运行验证原型
 
-* **集群扩展简述**：大规模部署时，每台会话节点每 2 秒向数据库报一次节点心跳（代替逐轮续租），槽位表与轮次表按 `deviceId` 分库，Redis 只做路由与防重放加速；按 1 万路并发 Opus（24kbps）估算，上行总带宽约 400 Mbps，服务端满载音频缓冲约 66 MB。
-* **可运行验证原型**：同目录 [prototype/](./prototype/README.md) 提供了完整单机验证服务和浏览器演示台，运行 `python -m pytest` 共 **21 项**本地 HTTP/WS 自动化测试全部通过（覆盖鉴权、乱序补缺、队列限速唤醒、断网重连、并发互斥、静音截断、残缺超时防误投、播报在途重连和原子领取）。原型默认用内存 SQLite（指定文件库时开启 WAL）与模拟 ASR/对话服务，真实识别率、磁盘崩溃恢复和线上时延需在真实环境另测。
+* **集群扩展简述**：大规模部署时，每台会话节点每 2 秒向数据库报一次节点心跳（代替逐轮续租），槽位表与轮次表按 `deviceId` 分库，Redis 只做路由与防重放加速；按 1 万路并发 Opus（24kbps）估算，纯应用层上行帧带宽约 400 Mbps（不含 TLS/TCP 封装开销），服务端满载音频载荷缓冲约 66 MB（不含语言对象头）。
+* **可运行验证原型**：同目录 [prototype/](./prototype/README.md) 提供了完整单机验证服务和浏览器演示台，运行 `python -m pytest` 共 **25 项**本地 HTTP/WS 自动化测试全部通过（覆盖鉴权、乱序补缺、队列限速唤醒、断网重连、`TURN_STREAM_LOST` 即时释放槽位、并发互斥、静音截断、帧流空闲与残缺超时防误投、ASR 超时熔断、播报在途重连、跨设备隔离和原子领取）。原型默认用内存 SQLite（指定文件库时开启 WAL）与模拟 ASR/对话服务，真实识别率、磁盘崩溃恢复和线上时延需在真实环境另测。

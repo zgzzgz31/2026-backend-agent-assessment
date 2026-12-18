@@ -37,12 +37,14 @@ class MockStreamingASRSession:
         owner_version: int,
         write_delay_sec: float = 0.002,
         connect_delay_sec: float = 0.005,
+        finish_delay_sec: float = 0.0,
     ) -> None:
         self.turn_id = turn_id
         self.attempt_id = attempt_id
         self.owner_version = owner_version
         self.write_delay_sec = write_delay_sec
         self.connect_delay_sec = connect_delay_sec
+        self.finish_delay_sec = finish_delay_sec
 
         self.connected = False
         self.closed = False
@@ -69,6 +71,10 @@ class MockStreamingASRSession:
 
     async def finish_and_get_segments(self) -> list[str]:
         """Close audio input (EOF) and return finalized transcript segments."""
+        if self.closed:
+            raise RuntimeError("ASR stream is already closed")
+        if self.finish_delay_sec > 0:
+            await asyncio.sleep(self.finish_delay_sec)
         self.eof_received = True
         full = "".join(self._chunks)
         if not full:
@@ -173,12 +179,15 @@ class DialogueDeliveryAdapter:
                 timeout=self.call_timeout_sec,
             )
             reply_text = resp["replyText"]
-            self.store.update_outbox_status(
+            updated = self.store.update_outbox_status(
                 turn_id=turn_id,
                 status="DELIVERED",
                 command_id=command_id,
                 reply_text=reply_text,
+                expected_status="IN_FLIGHT",
             )
+            if not updated:
+                return "STALE_OUTBOX_UPDATE"
             play_msg = {
                 "type": "PLAY",
                 "turnId": turn_id,
@@ -199,12 +208,15 @@ class DialogueDeliveryAdapter:
             if not self.dialogue_service.supports_idempotency:
                 # Non-idempotent downstream timed out or failed ambiguously -> mark UNKNOWN & stop retrying
                 fallback_text = "操作正在确认中，请稍后在 App 查看结果。"
-                self.store.update_outbox_status(
+                updated = self.store.update_outbox_status(
                     turn_id=turn_id,
                     status="UNKNOWN",
                     command_id=command_id,
                     reply_text=fallback_text,
+                    expected_status="IN_FLIGHT",
                 )
+                if not updated:
+                    return "STALE_OUTBOX_UPDATE"
                 await send_play_cb(
                     {
                         "type": "PLAY",
@@ -224,6 +236,6 @@ class DialogueDeliveryAdapter:
                     )
                 return "UNKNOWN"
 
-            # Idempotent downstream: reset to PENDING so outbox worker can retry with the same key
-            self.store.update_outbox_status(turn_id=turn_id, status="PENDING")
+            # Idempotent downstream: reset to PENDING only if still IN_FLIGHT
+            self.store.update_outbox_status(turn_id=turn_id, status="PENDING", expected_status="IN_FLIGHT")
             return "RETRYABLE_TIMEOUT" if is_timeout else "RETRYABLE_ERROR"

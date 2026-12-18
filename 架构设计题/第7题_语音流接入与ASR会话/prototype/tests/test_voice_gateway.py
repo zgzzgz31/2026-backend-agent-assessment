@@ -978,23 +978,41 @@ async def test_regression_max_utterance_incomplete_expires_no_dialogue() -> None
         assert rt.store.get_outbox(tid_c) is None
         assert rt.dialogue_service.call_count_by_turn[tid_c] == 0
 
-        # Part D: healthy continuous streaming hits max_utterance_ms -> clean forced truncation marked explicitly
+        # Part D: genuinely continuous streaming hits max_utterance_ms -> clean forced truncation marked explicitly
         async with await client.connect_ws() as ws_d:
             await ws_d.send(json.dumps({"type": "START", "requestId": "req_max_continuous"}))
             tid_d = json.loads(await ws_d.recv())["turnId"]
-            await ws_d.send(encode_frame(tid_d, 1, 0, 0, "TEXT:今天".encode("utf-8"), codec=CODEC_OPUS))
-            await ws_d.send(encode_frame(tid_d, 1, 1, 20, "TEXT:天气".encode("utf-8"), codec=CODEC_OPUS))
-
+            sent_chunks = ["今", "天", "天", "气", "真", "好", "呀", "啊", "哈", "喽"]
             collected: list[dict] = []
-            res_d = await client.recv_until(ws_d, lambda m: m.get("type") == "RESULT", timeout=2.0, collected=collected)
-            await client.recv_until(ws_d, lambda m: m.get("type") == "PLAY", timeout=2.0, collected=collected)
+
+            async def _stream_continuously() -> None:
+                for idx, ch in enumerate(sent_chunks):
+                    await ws_d.send(
+                        encode_frame(tid_d, 1, idx, idx * 20, f"TEXT:{ch}".encode("utf-8"), codec=CODEC_OPUS)
+                    )
+                    await asyncio.sleep(0.035)
+
+            feeder = asyncio.create_task(_stream_continuously())
+            try:
+                res_d = await client.recv_until(
+                    ws_d, lambda m: m.get("type") == "RESULT", timeout=2.0, collected=collected
+                )
+                await client.recv_until(ws_d, lambda m: m.get("type") == "PLAY", timeout=2.0, collected=collected)
+            finally:
+                feeder.cancel()
+                try:
+                    await feeder
+                except asyncio.CancelledError:
+                    pass
+
             stop_msgs = [m for m in collected if m.get("type") == "STOP_UPLOAD"]
             assert stop_msgs and stop_msgs[0].get("reason") == "MAX_UTTERANCE_MS"
-            assert stop_msgs[0].get("cutoffSeq") == 1
-            assert res_d["text"] == "今天天气"
+            cutoff = stop_msgs[0].get("cutoffSeq")
+            assert isinstance(cutoff, int) and cutoff >= 1
+            assert res_d["text"] == "".join(sent_chunks[: cutoff + 1])
             assert res_d.get("truncated") is True
             assert res_d.get("finishReason") == "MAX_UTTERANCE_MS"
-            assert rt.turn_manager.asr_history[tid_d].received_seqs == [0, 1]
+            assert rt.turn_manager.asr_history[tid_d].received_seqs == list(range(cutoff + 1))
             assert rt.dialogue_service.call_count_by_turn[tid_d] == 1
 
 
@@ -1130,6 +1148,219 @@ async def test_regression_outbox_atomic_claim_prevents_double_dispatch() -> None
     finally:
         await rt.turn_manager.shutdown()
         rt.store.close()
+
+
+async def test_regression_stream_lost_releases_slot_for_immediate_retry() -> None:
+    """P1 fix: TURN_STREAM_LOST (node restart or closed ASR) MUST release DB slot so immediate new START never hits DEVICE_BUSY."""
+    async with run_live_gateway() as (base_url, rt):
+        client = SimulatedHardwareClient(http_base_url=base_url)
+        assert (await client.authenticate()).status_code == 200
+
+        async with await client.connect_ws() as ws:
+            # Case A: simulate node restart (DB slot still occupied, active_turns wiped)
+            await ws.send(json.dumps({"type": "START", "requestId": "req_lost_restart"}))
+            tid1 = json.loads(await ws.recv())["turnId"]
+            old_turn1 = rt.turn_manager.active_turns.pop(tid1)
+            rt.turn_manager._cancel_all_timers(old_turn1)
+            rt.turn_manager._cancel_task(old_turn1.writer_task)
+            await old_turn1.asr.close()
+
+            await ws.send(json.dumps({"type": "RESUME", "turnId": tid1}))
+            err1 = await client.recv_until(ws, lambda m: m.get("type") == "ERROR")
+            assert err1["code"] == "TURN_STREAM_LOST"
+            assert rt.store.get_turn(tid1)["status"] == "FAILED"
+            slots = {s["device_id"]: s for s in rt.store.list_slots()}
+            assert slots["dev_10001"]["active_turn_id"] is None
+
+            # Immediate fresh START MUST succeed (not DEVICE_BUSY!)
+            await ws.send(json.dumps({"type": "START", "requestId": "req_after_lost_1"}))
+            ack2 = json.loads(await ws.recv())
+            assert ack2["type"] == "START_ACK"
+            tid2 = ack2["turnId"]
+
+            # Case B: ASR stream closed while turn still in active_turns
+            await rt.turn_manager.active_turns[tid2].asr.close()
+            await ws.send(json.dumps({"type": "RESUME", "turnId": tid2}))
+            err2 = await client.recv_until(ws, lambda m: m.get("type") == "ERROR")
+            assert err2["code"] == "TURN_STREAM_LOST"
+            assert tid2 not in rt.turn_manager.active_turns
+            assert rt.store.get_turn(tid2)["status"] == "FAILED"
+            slots = {s["device_id"]: s for s in rt.store.list_slots()}
+            assert slots["dev_10001"]["active_turn_id"] is None
+
+            # Case C: idempotent START hit after in-memory loss also releases slot cleanly
+            await ws.send(json.dumps({"type": "START", "requestId": "req_lost_idem"}))
+            tid3 = json.loads(await ws.recv())["turnId"]
+            old_turn3 = rt.turn_manager.active_turns.pop(tid3)
+            rt.turn_manager._cancel_all_timers(old_turn3)
+            rt.turn_manager._cancel_task(old_turn3.writer_task)
+            await old_turn3.asr.close()
+
+            await ws.send(json.dumps({"type": "START", "requestId": "req_lost_idem"}))
+            err3 = await client.recv_until(ws, lambda m: m.get("type") == "ERROR")
+            assert err3["code"] == "TURN_STREAM_LOST"
+            await ws.send(json.dumps({"type": "START", "requestId": "req_fresh_ok"}))
+            ack4 = json.loads(await ws.recv())
+            assert ack4["type"] == "START_ACK"
+
+
+async def test_regression_stream_idle_tail_loss_expires_no_dialogue() -> None:
+    """P2 fix: Tail packets lost while TCP stays open MUST expire via idle timeout (0 dialogue calls), while backpressure pauses idle timer."""
+    # Part A: stalled half-utterance with open TCP expires cleanly without calling dialogue
+    cfg_idle = GatewayConfig(frame_idle_timeout_sec=0.18, max_utterance_ms=800)
+    async with run_live_gateway(config=cfg_idle) as (base_url, rt):
+        client = SimulatedHardwareClient(http_base_url=base_url)
+        assert (await client.authenticate()).status_code == 200
+
+        async with await client.connect_ws() as ws:
+            await ws.send(json.dumps({"type": "START", "requestId": "req_idle_stall"}))
+            tid = json.loads(await ws.recv())["turnId"]
+            await ws.send(encode_frame(tid, 1, 0, 0, "TEXT:帮我".encode("utf-8"), codec=CODEC_OPUS))
+            await ws.send(encode_frame(tid, 1, 1, 20, "TEXT:转账".encode("utf-8"), codec=CODEC_OPUS))
+            # Freeze without sending tail/END while TCP stays open
+            err = await client.recv_until(ws, lambda m: m.get("type") == "ERROR", timeout=1.5)
+            assert err["code"] == "TURN_EXPIRED"
+            assert rt.store.get_turn(tid)["status"] == "EXPIRED"
+            assert rt.store.get_result(tid) is None
+            assert rt.store.get_outbox(tid) is None
+            assert rt.dialogue_service.call_count_by_turn[tid] == 0
+
+    # Part B: idle timer MUST pause during backpressure (rwnd=0) so slow ASR never falsely expires healthy turn
+    cfg_bp = GatewayConfig(
+        queue_capacity=2,
+        frame_idle_timeout_sec=0.14,
+        asr_connect_delay_sec=0.22,
+        asr_write_delay_sec=0.04,
+    )
+    async with run_live_gateway(config=cfg_bp) as (base_url, _rt):
+        client = SimulatedHardwareClient(http_base_url=base_url)
+        assert (await client.authenticate()).status_code == 200
+        async with await client.connect_ws() as ws:
+            await ws.send(json.dumps({"type": "START", "requestId": "req_idle_bp"}))
+            tid = json.loads(await ws.recv())["turnId"]
+            frames = client.build_text_frames(["慢", "消", "费"], turn_id=tid, epoch=1)
+            await ws.send(frames[0][1])
+            await ws.send(frames[1][1])
+            await client.recv_until(ws, lambda m: m.get("type") == "ACK" and m.get("rwnd") == 0)
+            await client.recv_until(ws, lambda m: m.get("type") == "ACK" and m.get("rwnd", 0) >= 1, timeout=2.0)
+            await ws.send(frames[2][1])
+            res = await client.recv_until(ws, lambda m: m.get("type") == "RESULT", timeout=2.0)
+            assert res["text"] == "慢消费"
+
+
+async def test_regression_reclaimed_slot_cleans_memory_and_asr_timeout_guards() -> None:
+    """P2 fix: Same-node hard_slot_ttl reclaim cleans leaked TurnContext/ASR; ASR finish timeout fails cleanly and RESUME returns TURN_STREAM_LOST."""
+    # Part A: same-node hard_slot_ttl reclaim cleans old in-memory turn & closes ASR handle
+    cfg_reclaim = GatewayConfig(
+        hard_slot_ttl_sec=0.15,
+        max_utterance_ms=5_000,
+        frame_idle_timeout_sec=5.0,
+    )
+    async with run_live_gateway(config=cfg_reclaim) as (base_url, rt):
+        client = SimulatedHardwareClient(http_base_url=base_url)
+        assert (await client.authenticate()).status_code == 200
+        async with await client.connect_ws() as ws:
+            await ws.send(json.dumps({"type": "START", "requestId": "req_old_ttl"}))
+            tid1 = json.loads(await ws.recv())["turnId"]
+            old_asr = rt.turn_manager.active_turns[tid1].asr
+            await asyncio.sleep(0.22)
+
+            await ws.send(json.dumps({"type": "START", "requestId": "req_new_reclaim"}))
+            ack2 = json.loads(await ws.recv())
+            assert ack2["type"] == "START_ACK"
+            tid2 = ack2["turnId"]
+            assert tid1 not in rt.turn_manager.active_turns
+            assert list(rt.turn_manager.active_turns.keys()) == [tid2]
+            assert old_asr.closed is True
+
+    # Part B: hanging ASR finish times out cleanly, releases slot, and RESUME returns TURN_STREAM_LOST
+    cfg_asr_to = GatewayConfig(
+        asr_finish_delay_sec=0.50,
+        asr_finish_timeout_sec=0.12,
+    )
+    async with run_live_gateway(config=cfg_asr_to) as (base_url, rt):
+        client = SimulatedHardwareClient(http_base_url=base_url)
+        assert (await client.authenticate()).status_code == 200
+        async with await client.connect_ws() as ws:
+            await ws.send(json.dumps({"type": "START", "requestId": "req_asr_to"}))
+            tid = json.loads(await ws.recv())["turnId"]
+            for _, raw in client.build_text_frames(["卡", "住"], turn_id=tid, epoch=1):
+                await ws.send(raw)
+
+            err = await client.recv_until(ws, lambda m: m.get("type") == "ERROR", timeout=2.0)
+            assert err["code"] == "ASR_TIMEOUT"
+            assert tid not in rt.turn_manager.active_turns
+            slots = {s["device_id"]: s for s in rt.store.list_slots()}
+            assert slots["dev_10001"]["active_turn_id"] is None
+
+            await ws.send(json.dumps({"type": "RESUME", "turnId": tid}))
+            r_err = await client.recv_until(ws, lambda m: m.get("type") == "ERROR", timeout=2.0)
+            assert r_err["code"] == "TURN_STREAM_LOST"
+
+
+async def test_regression_cross_device_isolation_end_finalizing_resume_and_outbox_guard() -> None:
+    """P2 fixes: cross-device turnId returns TURN_NOT_FOUND, duplicate END after COMPLETED returns STOP_UPLOAD, FINALIZING RESUME emits STOP_UPLOAD & delivers RESULT/PLAY, and outbox update is status-guarded."""
+    cfg = GatewayConfig(asr_finish_delay_sec=0.22, asr_finish_timeout_sec=2.0)
+    async with run_live_gateway(config=cfg) as (base_url, rt):
+        client_a = SimulatedHardwareClient(
+            http_base_url=base_url, device_id="dev_10001", sn="SN20260001", device_secret="secret_dev_10001"
+        )
+        client_b = SimulatedHardwareClient(
+            http_base_url=base_url, device_id="dev_10002", sn="SN20260002", device_secret="secret_dev_10002"
+        )
+        assert (await client_a.authenticate()).status_code == 200
+        assert (await client_b.authenticate()).status_code == 200
+
+        ws_a1 = await client_a.connect_ws()
+        ws_b = await client_b.connect_ws()
+        try:
+            await ws_a1.send(json.dumps({"type": "START", "requestId": "req_iso_a"}))
+            tid = json.loads(await ws_a1.recv())["turnId"]
+
+            # Cross-device audio frame & END MUST get TURN_NOT_FOUND (never STALE_EPOCH leak)
+            await ws_b.send(encode_frame(tid, 1, 0, 0, b"TEXT:evil", codec=CODEC_OPUS))
+            err_b1 = json.loads(await ws_b.recv())
+            assert err_b1["code"] == "TURN_NOT_FOUND"
+
+            await ws_b.send(json.dumps({"type": "END", "turnId": tid, "lastSeq": 0}))
+            err_b2 = json.loads(await ws_b.recv())
+            assert err_b2["code"] == "TURN_NOT_FOUND"
+
+            # Stream utterance to FINALIZING, then disconnect & RESUME during FINALIZING
+            for _, raw in client_a.build_text_frames(["收", "尾"], turn_id=tid, epoch=1):
+                await ws_a1.send(raw)
+            await asyncio.sleep(0.05)
+            await ws_a1.close()
+
+            async with await client_a.connect_ws() as ws_a2:
+                await ws_a2.send(json.dumps({"type": "RESUME", "turnId": tid}))
+                collected: list[dict] = []
+                res = await client_a.recv_until(
+                    ws_a2, lambda m: m.get("type") == "RESULT", timeout=2.5, collected=collected
+                )
+                assert res["text"] == "收尾"
+                play = await client_a.recv_until(
+                    ws_a2, lambda m: m.get("type") == "PLAY", timeout=2.5, collected=collected
+                )
+                assert "收尾" in play["text"]
+                # Verify FINALIZING resume sent RESUME_ACK(finalizing=True) + STOP_UPLOAD
+                r_acks = [m for m in collected if m.get("type") == "RESUME_ACK"]
+                assert r_acks and r_acks[0].get("finalizing") is True
+                assert any(m.get("type") == "STOP_UPLOAD" for m in collected)
+
+                # Duplicate END after COMPLETED returns STOP_UPLOAD (not TURN_NOT_FOUND)
+                await ws_a2.send(json.dumps({"type": "END", "turnId": tid, "lastSeq": 1}))
+                dup_end = json.loads(await ws_a2.recv())
+                assert dup_end["type"] == "STOP_UPLOAD"
+
+                # Outbox status guard: late stale reset to PENDING cannot overwrite DELIVERED
+                assert rt.store.get_outbox(tid)["status"] == "DELIVERED"
+                assert rt.store.update_outbox_status(turn_id=tid, status="PENDING", expected_status="IN_FLIGHT") is False
+                assert rt.store.get_outbox(tid)["status"] == "DELIVERED"
+        finally:
+            await ws_a1.close()
+            await ws_b.close()
+
 
 
 

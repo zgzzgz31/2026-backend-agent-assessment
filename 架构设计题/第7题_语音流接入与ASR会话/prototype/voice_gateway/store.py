@@ -28,6 +28,7 @@ class AcquireSlotResult:
     turn_status: str | None = None
     final_text: str | None = None
     active_turn_id: str | None = None
+    reclaimed_turn_id: str | None = None
 
 
 class AuthoritativeStore:
@@ -88,6 +89,7 @@ class AuthoritativeStore:
                     owner_version INTEGER NOT NULL,
                     attempt_id TEXT NOT NULL,
                     status TEXT NOT NULL,
+                    error_code TEXT,
                     final_text TEXT,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
@@ -249,9 +251,17 @@ class AuthoritativeStore:
                     )
 
                 # Branch 3: reclaim expired stale turn if present
+                reclaimed_turn_id: str | None = None
                 if active_turn_id is not None:
+                    reclaimed_turn_id = active_turn_id
                     cur.execute(
-                        "UPDATE asr_turn SET status = 'EXPIRED', updated_at = ? WHERE turn_id = ? AND status NOT IN ('COMPLETED', 'FAILED', 'EXPIRED')",
+                        """
+                        UPDATE asr_turn
+                        SET status = 'EXPIRED',
+                            error_code = COALESCE(error_code, 'TURN_EXPIRED'),
+                            updated_at = ?
+                        WHERE turn_id = ? AND status NOT IN ('COMPLETED', 'FAILED', 'EXPIRED')
+                        """,
                         (now, active_turn_id),
                     )
 
@@ -263,8 +273,8 @@ class AuthoritativeStore:
                         turn_id, device_id, request_id, session_id,
                         codec, sample_rate, channels, frame_duration_ms,
                         owner_node, owner_version, attempt_id, status,
-                        final_text, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CREATED', NULL, ?, ?)
+                        error_code, final_text, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CREATED', NULL, NULL, ?, ?)
                     """,
                     (
                         new_turn_id,
@@ -298,6 +308,7 @@ class AuthoritativeStore:
                     owner_node=self.node_id,
                     owner_version=new_version,
                     turn_status="CREATED",
+                    reclaimed_turn_id=reclaimed_turn_id,
                 )
             except Exception:
                 cur.execute("ROLLBACK")
@@ -377,6 +388,7 @@ class AuthoritativeStore:
         turn_id: str,
         owner_version: int,
         new_status: str,
+        error_code: str | None = None,
     ) -> bool:
         """Fenced slot release: stale owner_version can never evict a newer turn."""
         now = time.time()
@@ -385,8 +397,14 @@ class AuthoritativeStore:
             cur.execute("BEGIN IMMEDIATE")
             try:
                 cur.execute(
-                    "UPDATE asr_turn SET status = ?, updated_at = ? WHERE turn_id = ? AND owner_version = ?",
-                    (new_status, now, turn_id, owner_version),
+                    """
+                    UPDATE asr_turn
+                    SET status = ?,
+                        error_code = COALESCE(?, error_code),
+                        updated_at = ?
+                    WHERE turn_id = ? AND owner_version = ? AND status NOT IN ('COMPLETED', 'FAILED', 'EXPIRED')
+                    """,
+                    (new_status, error_code, now, turn_id, owner_version),
                 )
                 cur.execute(
                     """
@@ -439,24 +457,41 @@ class AuthoritativeStore:
         status: str,
         command_id: str | None = None,
         reply_text: str | None = None,
-    ) -> None:
+        expected_status: str | None = "IN_FLIGHT",
+    ) -> bool:
+        """Update outbox row guarded by expected_status (default IN_FLIGHT) to prevent stale overwrites."""
         now = time.time()
         with self._lock:
             cur = self._conn.cursor()
             cur.execute("BEGIN IMMEDIATE")
             try:
-                cur.execute(
-                    """
-                    UPDATE dialogue_outbox
-                    SET status = ?,
-                        command_id = COALESCE(?, command_id),
-                        reply_text = COALESCE(?, reply_text),
-                        updated_at = ?
-                    WHERE turn_id = ?
-                    """,
-                    (status, command_id, reply_text, now, turn_id),
-                )
+                if expected_status is not None:
+                    cur.execute(
+                        """
+                        UPDATE dialogue_outbox
+                        SET status = ?,
+                            command_id = COALESCE(?, command_id),
+                            reply_text = COALESCE(?, reply_text),
+                            updated_at = ?
+                        WHERE turn_id = ? AND status = ?
+                        """,
+                        (status, command_id, reply_text, now, turn_id, expected_status),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        UPDATE dialogue_outbox
+                        SET status = ?,
+                            command_id = COALESCE(?, command_id),
+                            reply_text = COALESCE(?, reply_text),
+                            updated_at = ?
+                        WHERE turn_id = ?
+                        """,
+                        (status, command_id, reply_text, now, turn_id),
+                    )
+                updated = cur.rowcount > 0
                 cur.execute("COMMIT")
+                return updated
             except Exception:
                 cur.execute("ROLLBACK")
                 raise

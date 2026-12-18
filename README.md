@@ -9,7 +9,7 @@
 | 模块 | 内容简介 | 核心入口 / 文档 | 验证状态 |
 | :--- | :--- | :--- | :---: |
 | **核心实现：MiniAgent** | 零框架依赖的最小可用 AI Agent Runtime（4 步 Loop、4 个内置工具、多窗口硬隔离、Turn 原子压缩、离线/真实 API 演示） | [main.py](main.py) / [demo.py](demo.py) / [src/mini_agent/](src/mini_agent/) | `106 passed` + 真实 API 4/4 通过 |
-| **架构设计题 1（第 7 题）** | 硬件主板语音流接入与 ASR 会话设计（设备鉴权、40B 二进制帧乱序补缺、`rwnd` 背压、断网重连防重、`device_slot` 互斥 + **独立可运行原型与演示台**） | [设计文档](架构设计题/第7题_语音流接入与ASR会话/第7题_硬件主板语音流接入与ASR会话设计.md) · [原型说明](架构设计题/第7题_语音流接入与ASR会话/prototype/README.md) | `21 passed`（本地 HTTP/WS 原型） |
+| **架构设计题 1（第 7 题）** | 硬件主板语音流接入与 ASR 会话设计（设备鉴权、40B 二进制帧乱序补缺、`rwnd` 背压、断网重连防重、`device_slot` 互斥 + **独立可运行原型与演示台**） | [设计文档](架构设计题/第7题_语音流接入与ASR会话/第7题_硬件主板语音流接入与ASR会话设计.md) · [原型说明](架构设计题/第7题_语音流接入与ASR会话/prototype/README.md) | `25 passed`（本地 HTTP/WS 原型） |
 | **架构设计题 2（附加题）** | Agent Harness 架构设计笔试题作答（覆盖 Context 压缩、Memory 召回、长程 Task、Busy 状态 Runtime、Claude Code vs OpenAI-compatible 对比五大模块） | [附加：Agent harness架构设计题解答.md](架构设计题/附加：Agent%20harness架构设计题解答.md) | 5 大模块完整作答 |
 | **AI 协作与排障日志** | Vibe Coding Prompt 演化、反例审查、边界加固与真实模型演示记录 | [ai_prompt_and_troubleshooting_log.md](docs/ai_prompt_and_troubleshooting_log.md) | 同步更新 |
 
@@ -105,7 +105,7 @@ python demo.py
     └── 第7题_语音流接入与ASR会话/
         ├── 第7题_硬件主板语音流接入与ASR会话设计.md  # 完整方案文档（含架构图、复杂度与时序图）
         ├── images/                        # 架构设计配图（系统架构 / 乱序重组 / 断网重连分区）
-        └── prototype/                     # 独立单机可运行语音网关验证原型 + 浏览器实时演示台（21 项测试）
+        └── prototype/                     # 独立单机可运行语音网关验证原型 + 浏览器实时演示台（25 项测试）
 ```
 
 ---
@@ -269,15 +269,15 @@ python demo.py
 
 **方案核心要点**：
 1. **数据流与控制面分离**：音频流仅在内存定长缓冲中流转、不逐帧写库；设备鉴权、单设备占槽、最终识别文本与播报投递记录落库保证一致性。
-2. **安全鉴权与无感续期**：HMAC-SHA256 开机换取短期 JWT（支持无电池主板 `CLOCK_SKEW` 校时与 `(deviceId, nonce)` 防重放），WebSocket 长连接支持 `AUTH_REFRESH` 原地续期、说话中途不踢断。
+2. **安全鉴权与无感续期**：HMAC-SHA256 恒定时间验签换取短期 JWT（支持无电池主板 `CLOCK_SKEW` 校时与 `(deviceId, nonce)` `SET NX EX` 原子防重放），WebSocket 长连接支持 `AUTH_REFRESH` 原地续期、说话中途不踢断。
 3. **40 字节二进制音频帧与有序重组**：以 `Pending[W]` 定长乱序窗 + `RingBuffer[B]` 有界环形队列实现均摊 $O(1)$ 排序入队、`missingRanges` 精准催补与 `rwnd` 背压限速。
 4. **断网重连防重复识别与单设备互斥**：重连后由原节点递增 `epoch` 拦截旧连接幽灵包，按服务端 `nextSeq` 续传绝不重复送 ASR；数据库 `device_slot` 槽位表配合 `owner_version` 与 `(device_id, request_id)` 唯一索引保证同一设备并发互斥与重试幂等。
-5. **端到端止损与单机原型验证**：针对已有对话服务是否支持幂等键明确给出重试 / `UNKNOWN` 止损边界；配套 FastAPI / WebSocket 原型与零依赖三栏可视化演示台可通过以下命令独立运行（**21 项本地 HTTP/WS 自动化测试全部通过**）：
+5. **端到端止损与单机原型验证**：针对已有对话服务是否支持幂等键明确给出重试 / `UNKNOWN` 止损边界，补齐帧流空闲超时防误投、ASR 超时熔断、`TURN_STREAM_LOST` 即时释放槽位及跨设备隔离保护；配套 FastAPI / WebSocket 原型与零依赖三栏可视化演示台可通过以下命令独立运行（**25 项本地 HTTP/WS 自动化测试全部通过**）：
 
 ```bash
 cd "架构设计题/第7题_语音流接入与ASR会话/prototype"
 python -m pip install -r requirements.txt
-python -m pytest                                                      # 运行 21 项原型验收测试
+python -m pytest                                                      # 运行 25 项原型验收测试
 python -m uvicorn voice_gateway.app:app --host 127.0.0.1 --port 8000  # 启动演示台：http://127.0.0.1:8000
 ```
 

@@ -50,11 +50,16 @@ class GatewayConfig:
     max_utterance_ms: int = 30_000
     hard_slot_ttl_sec: float = 45.0
     reconnect_grace_sec: float = 5.0
+    frame_idle_timeout_sec: float = 3.0  # Inter-frame stall timeout during STREAMING (<=0 disables)
     gap_nack_retry_sec: float = 0.3
     gap_timeout_sec: float = 1.5
     vad_silence_threshold_ms: int = 600
     asr_write_delay_sec: float = 0.002
     asr_connect_delay_sec: float = 0.005
+    asr_finish_delay_sec: float = 0.0
+    asr_connect_timeout_sec: float = 5.0
+    asr_write_timeout_sec: float = 5.0
+    asr_finish_timeout_sec: float = 3.0
     max_asr_history: int = 500
 
 
@@ -152,7 +157,9 @@ class TurnContext:
     has_speech: bool = False
     partial_text: str = ""
     final_text: str | None = None
+    error_code: str | None = None
     created_mono: float = field(default_factory=time.monotonic)
+    last_frame_mono: float = field(default_factory=time.monotonic)
 
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     queue_not_empty: asyncio.Event = field(default_factory=asyncio.Event)
@@ -162,6 +169,7 @@ class TurnContext:
     delayed_ack_task: asyncio.Task[None] | None = None
     gap_timer_task: asyncio.Task[None] | None = None
     gap_timer_seq: int | None = None
+    idle_timer_task: asyncio.Task[None] | None = None
     reconnect_timer_task: asyncio.Task[None] | None = None
     max_duration_task: asyncio.Task[None] | None = None
 
@@ -263,10 +271,47 @@ class TurnManager:
         self._cancel_task(turn.gap_timer_task)
         turn.gap_timer_task = None
         turn.gap_timer_seq = None
+        self._cancel_task(turn.idle_timer_task)
+        turn.idle_timer_task = None
         self._cancel_task(turn.reconnect_timer_task)
         turn.reconnect_timer_task = None
         self._cancel_task(turn.max_duration_task)
         turn.max_duration_task = None
+
+    @staticmethod
+    def _terminal_resume_error_code(status: str, error_code: str | None) -> str:
+        if status == "FAILED" and error_code and (
+            error_code == "TURN_STREAM_LOST" or error_code.startswith("ASR_")
+        ):
+            return "TURN_STREAM_LOST"
+        return "TURN_EXPIRED"
+
+    def _release_lost_stream_in_db(self, device_id: str, turn_id: str, owner_version: int) -> None:
+        self.store.release_slot_if_owner(
+            device_id=device_id,
+            turn_id=turn_id,
+            owner_version=owner_version,
+            new_status="FAILED",
+            error_code="TURN_STREAM_LOST",
+        )
+        self.cache.delete(f"turn:route:{turn_id}")
+
+    async def _cleanup_reclaimed_local_turn(self, turn_id: str) -> None:
+        old_turn = self.active_turns.get(turn_id)
+        if old_turn is None:
+            return
+        async with old_turn.lock:
+            if old_turn.state not in TERMINAL_STATES:
+                old_turn.state = TurnState.EXPIRED
+                old_turn.error_code = old_turn.error_code or "TURN_EXPIRED"
+            old_turn.pending.clear()
+            self._cancel_all_timers(old_turn)
+            self._cancel_task(old_turn.writer_task)
+            if self._conn_to_turn.get(old_turn.active_conn.conn_id) == old_turn.turn_id:
+                self._conn_to_turn.pop(old_turn.active_conn.conn_id, None)
+            self.active_turns.pop(old_turn.turn_id, None)
+            self.cache.delete(f"turn:route:{old_turn.turn_id}")
+        await old_turn.asr.close()
 
     def get_state_snapshot(self) -> dict[str, Any]:
         return {
@@ -399,9 +444,15 @@ class TurnManager:
                         }
                     )
                     return
+                if latest is not None:
+                    self._release_lost_stream_in_db(conn.device_id, res.turn_id, int(latest["owner_version"]))
                 await conn.safe_send({"type": "ERROR", "code": "TURN_STREAM_LOST", "turnId": res.turn_id})
                 return
 
+            stream_lost = False
+            lost_snap: dict[str, Any] | None = None
+            ack: dict[str, Any] | None = None
+            snap: dict[str, Any] | None = None
             async with turn.lock:
                 # TOCTOU guard: turn may have completed while acquiring lock
                 if turn.state in TERMINAL_STATES:
@@ -413,7 +464,11 @@ class TurnManager:
                         "finalText": turn.final_text,
                         "idempotent": True,
                     }
-                    snap = None
+                elif turn.asr.closed:
+                    _, lost_snap = self._transition_to_terminal_locked(
+                        turn, TurnState.FAILED, error_code="TURN_STREAM_LOST"
+                    )
+                    stream_lost = True
                 else:
                     if turn.active_conn.conn_id != conn.conn_id:
                         self._conn_to_turn.pop(turn.active_conn.conn_id, None)
@@ -428,7 +483,9 @@ class TurnManager:
                                 if (turn.next_seq > 0 or turn.pending.count > 0)
                                 else TurnState.CREATED
                             )
+                            turn.last_frame_mono = time.monotonic()
                             self._maybe_reschedule_gap_timer_locked(turn)
+                            self._maybe_reschedule_idle_timer_locked(turn)
 
                     ack = {
                         "type": "START_ACK",
@@ -441,19 +498,30 @@ class TurnManager:
                         "idempotent": True,
                     }
                     snap = turn.snapshot()
-            await conn.safe_send(ack)
+            if stream_lost:
+                await turn.asr.close()
+                await conn.safe_send({"type": "ERROR", "code": "TURN_STREAM_LOST", "turnId": res.turn_id})
+                if lost_snap is not None:
+                    await self.monitor.emit("TURN_TERMINATED", {**lost_snap, "reason": "TURN_STREAM_LOST"})
+                return
+            if ack is not None:
+                await conn.safe_send(ack)
             if snap is not None:
                 await self.monitor.emit("START_IDEMPOTENT_HIT", snap)
             return
 
         # Outcome == CREATED
         assert res.turn_id is not None and res.session_id is not None
+        if res.reclaimed_turn_id:
+            await self._cleanup_reclaimed_local_turn(res.reclaimed_turn_id)
+
         asr_session = MockStreamingASRSession(
             turn_id=res.turn_id,
             attempt_id=attempt_id,
             owner_version=res.owner_version,
             write_delay_sec=self.config.asr_write_delay_sec,
             connect_delay_sec=self.config.asr_connect_delay_sec,
+            finish_delay_sec=self.config.asr_finish_delay_sec,
         )
         turn = TurnContext(
             turn_id=res.turn_id,
@@ -571,24 +639,45 @@ class TurnManager:
             return
 
         if record["status"] in ("EXPIRED", "FAILED"):
-            await conn.safe_send({"type": "ERROR", "code": "TURN_EXPIRED", "turnId": turn_id})
+            code = self._terminal_resume_error_code(record["status"], record.get("error_code"))
+            await conn.safe_send({"type": "ERROR", "code": code, "turnId": turn_id})
             return
 
         turn = self.active_turns.get(turn_id)
-        if turn is None or turn.asr.closed:
+        if turn is None:
+            latest = self.store.get_turn(turn_id)
+            if latest is None or latest["device_id"] != conn.device_id:
+                await conn.safe_send({"type": "ERROR", "code": "TURN_NOT_FOUND", "turnId": turn_id})
+                return
+            if latest["status"] == "COMPLETED":
+                await self._replay_completed_result_and_play(conn, turn_id, latest["final_text"] or "")
+                return
+            if latest["status"] in ("EXPIRED", "FAILED"):
+                code = self._terminal_resume_error_code(latest["status"], latest.get("error_code"))
+                await conn.safe_send({"type": "ERROR", "code": code, "turnId": turn_id})
+                return
+            # In-memory turn state lost (e.g. node restart) -> release DB slot immediately so user can re-speak
+            self._release_lost_stream_in_db(conn.device_id, turn_id, int(latest["owner_version"]))
             await conn.safe_send({"type": "ERROR", "code": "TURN_STREAM_LOST", "turnId": turn_id})
             return
 
         completed_text: str | None = None
         error_code: str | None = None
+        lost_snap: dict[str, Any] | None = None
         ack: dict[str, Any] | None = None
+        stop_upload_msg: dict[str, Any] | None = None
         snap: dict[str, Any] | None = None
 
         async with turn.lock:
             if turn.state == TurnState.COMPLETED:
                 completed_text = turn.final_text or ""
             elif turn.state in TERMINAL_STATES:
-                error_code = "TURN_EXPIRED"
+                error_code = self._terminal_resume_error_code(turn.state.value, turn.error_code)
+            elif turn.asr.closed:
+                _, lost_snap = self._transition_to_terminal_locked(
+                    turn, TurnState.FAILED, error_code="TURN_STREAM_LOST"
+                )
+                error_code = "TURN_STREAM_LOST"
             else:
                 self._conn_to_turn.pop(turn.active_conn.conn_id, None)
                 turn.active_conn = conn
@@ -602,11 +691,13 @@ class TurnManager:
                         if (turn.next_seq > 0 or turn.pending.count > 0)
                         else TurnState.CREATED
                     )
+                    turn.last_frame_mono = time.monotonic()
                     self._maybe_reschedule_gap_timer_locked(turn)
+                    self._maybe_reschedule_idle_timer_locked(turn)
 
                 missing = (
                     []
-                    if turn.backpressure_active
+                    if (turn.backpressure_active or turn.state == TurnState.FINALIZING)
                     else turn.pending.calc_missing_ranges(turn.next_seq, turn.last_seq)
                 )
                 ack = {
@@ -617,16 +708,29 @@ class TurnManager:
                     "rwnd": turn.audio_queue.free_slots(),
                     "missingRanges": missing,
                 }
+                if turn.state == TurnState.FINALIZING:
+                    ack["finalizing"] = True
+                    stop_upload_msg = {"type": "STOP_UPLOAD", "turnId": turn.turn_id}
+                    if turn.finish_reason is not None:
+                        stop_upload_msg["reason"] = turn.finish_reason
+                    if turn.cutoff_seq is not None:
+                        stop_upload_msg["cutoffSeq"] = turn.cutoff_seq
                 snap = turn.snapshot()
 
+        if lost_snap is not None:
+            await turn.asr.close()
         if completed_text is not None:
             await self._replay_completed_result_and_play(conn, turn_id, completed_text)
             return
         if error_code is not None:
             await conn.safe_send({"type": "ERROR", "code": error_code, "turnId": turn_id})
+            if lost_snap is not None:
+                await self.monitor.emit("TURN_TERMINATED", {**lost_snap, "reason": error_code})
             return
         if ack is not None:
             await conn.safe_send(ack)
+        if stop_upload_msg is not None:
+            await conn.safe_send(stop_upload_msg)
         if snap is not None:
             await self.monitor.emit("TURN_RESUMED", {**snap, "clientLastAckSeq": msg.get("lastAckSeq")})
 
@@ -646,10 +750,12 @@ class TurnManager:
             if turn.state in TERMINAL_STATES or turn.state == TurnState.FINALIZING:
                 return
             turn.state = TurnState.RECONNECTING
-            # Pause gap_timer during RECONNECTING so 1.5s gap timeout never kills a 5s reconnect grace period
+            # Pause gap_timer & idle_timer during RECONNECTING so they never kill the reconnect grace period
             self._cancel_task(turn.gap_timer_task)
             turn.gap_timer_task = None
             turn.gap_timer_seq = None
+            self._cancel_task(turn.idle_timer_task)
+            turn.idle_timer_task = None
             self._cancel_task(turn.delayed_ack_task)
             turn.delayed_ack_task = None
 
@@ -669,44 +775,64 @@ class TurnManager:
 
         turn = self.active_turns.get(turn_id)
         if turn is None:
+            record = self.store.get_turn(turn_id)
+            if record is not None and record["device_id"] == conn.device_id and record["status"] == "COMPLETED":
+                await conn.safe_send({"type": "STOP_UPLOAD", "turnId": turn_id})
+                return
             await conn.safe_send({"type": "ERROR", "code": "TURN_NOT_FOUND", "turnId": turn_id})
             return
 
+        outgoing_msg: dict[str, Any] | None = None
+        stop_upload_msg: dict[str, Any] | None = None
+        snap: dict[str, Any] | None = None
+
         async with turn.lock:
-            if turn.active_conn.conn_id != conn.conn_id:
-                await conn.safe_send({"type": "ERROR", "code": "STALE_EPOCH", "turnId": turn_id})
-                return
-            if turn.state in (TurnState.FINALIZING, *TERMINAL_STATES):
+            if turn.device_id != conn.device_id:
+                outgoing_msg = {"type": "ERROR", "code": "TURN_NOT_FOUND", "turnId": turn_id}
+            elif turn.active_conn.conn_id != conn.conn_id:
+                outgoing_msg = {"type": "ERROR", "code": "STALE_EPOCH", "turnId": turn_id}
+            elif turn.state in (TurnState.FINALIZING, *TERMINAL_STATES):
                 stop_msg: dict[str, Any] = {"type": "STOP_UPLOAD", "turnId": turn_id}
                 if turn.finish_reason is not None:
                     stop_msg["reason"] = turn.finish_reason
                 if turn.cutoff_seq is not None:
                     stop_msg["cutoffSeq"] = turn.cutoff_seq
-                await conn.safe_send(stop_msg)
-                return
-            if not self._register_end_once(turn, last_seq):
-                await conn.safe_send({"type": "ERROR", "code": "CONFLICTING_END_SEQ", "turnId": turn_id})
-                return
-            pushed, _ = self._drain_contiguous(turn)
-            turn.frames_since_ack += pushed
-            ack = self._build_ack_and_reset_counters(turn)
-            stop_upload_msg = self._pop_stop_upload_locked(turn)
-            snap = turn.snapshot()
+                outgoing_msg = stop_msg
+            elif not self._register_end_once(turn, last_seq):
+                outgoing_msg = {"type": "ERROR", "code": "CONFLICTING_END_SEQ", "turnId": turn_id}
+            else:
+                pushed, _ = self._drain_contiguous(turn)
+                turn.frames_since_ack += pushed
+                outgoing_msg = self._build_ack_and_reset_counters(turn)
+                stop_upload_msg = self._pop_stop_upload_locked(turn)
+                snap = turn.snapshot()
 
-        await conn.safe_send(ack)
+        if outgoing_msg is not None:
+            await conn.safe_send(outgoing_msg)
         if stop_upload_msg is not None:
             await conn.safe_send(stop_upload_msg)
-        await self.monitor.emit("END_REGISTERED", snap)
+        if snap is not None:
+            await self.monitor.emit("END_REGISTERED", snap)
 
     async def handle_cancel(self, conn: ConnectionHandle, msg: dict[str, Any]) -> None:
         turn_id = str(msg.get("turnId") or "").strip()
         turn = self.active_turns.get(turn_id)
         if turn is None:
             return
+        cancel_conn: ConnectionHandle | None = None
+        snap: dict[str, Any] | None = None
         async with turn.lock:
-            if turn.active_conn.conn_id != conn.conn_id:
+            if turn.device_id != conn.device_id or turn.active_conn.conn_id != conn.conn_id:
                 return
-        await self._fail_and_cleanup_turn(turn, TurnState.FAILED, "CANCELLED", notify=True)
+            cancel_conn, snap = self._transition_to_terminal_locked(
+                turn, TurnState.FAILED, error_code="CANCELLED"
+            )
+        if snap is None:
+            return
+        await turn.asr.close()
+        if cancel_conn is not None:
+            await cancel_conn.safe_send({"type": "ERROR", "code": "CANCELLED", "turnId": turn.turn_id})
+        await self.monitor.emit("TURN_TERMINATED", {**snap, "reason": "CANCELLED"})
 
     # ------------------------------------------------------------------
     # Binary Audio Frame Path (reordering, deduplication, backpressure & VAD cutoff)
@@ -727,8 +853,10 @@ class TurnManager:
         monitor_event: tuple[str, dict[str, Any]] | None = None
 
         async with turn.lock:
-            # 1. Connection & epoch validation
-            if frame.epoch != turn.epoch or conn.conn_id != turn.active_conn.conn_id:
+            # 1. Device ownership, connection & epoch validation
+            if turn.device_id != conn.device_id:
+                outgoing_msg = {"type": "ERROR", "code": "TURN_NOT_FOUND", "turnId": frame.turn_id}
+            elif frame.epoch != turn.epoch or conn.conn_id != turn.active_conn.conn_id:
                 outgoing_msg = {
                     "type": "ERROR",
                     "code": "STALE_EPOCH",
@@ -774,6 +902,7 @@ class TurnManager:
             else:
                 if turn.state == TurnState.CREATED:
                     turn.state = TurnState.STREAMING
+                turn.last_frame_mono = time.monotonic()
                 if frame.is_last:
                     turn.last_seq = frame.seq
                 if frame.seq > turn.max_seen_seq:
@@ -783,6 +912,7 @@ class TurnManager:
                 pushed, hit_backpressure = self._drain_contiguous(turn)
                 turn.frames_since_ack += pushed
                 stop_upload_msg = self._pop_stop_upload_locked(turn)
+                self._maybe_reschedule_idle_timer_locked(turn)
 
                 # 7. Delayed cumulative ACK vs immediate flush
                 has_real_gap = turn.pending.has_real_gap(turn.next_seq)
@@ -838,6 +968,48 @@ class TurnManager:
             and (turn.pending.has_real_gap(turn.next_seq) or turn.last_seq is not None)
         ):
             self._schedule_gap_timer_once(turn, turn.next_seq)
+
+    def _maybe_reschedule_idle_timer_locked(self, turn: TurnContext) -> None:
+        """Arm or pause inter-frame idle watchdog so stalled half-utterances expire instead of truncating."""
+        self._cancel_task(turn.idle_timer_task)
+        turn.idle_timer_task = None
+        if (
+            self.config.frame_idle_timeout_sec <= 0
+            or turn.input_complete
+            or turn.backpressure_active
+            or turn.state != TurnState.STREAMING
+        ):
+            return
+
+        expected_last_mono = turn.last_frame_mono
+
+        async def _idle_watchdog() -> None:
+            try:
+                await asyncio.sleep(self.config.frame_idle_timeout_sec)
+                expired_conn: ConnectionHandle | None = None
+                expired_snap: dict[str, Any] | None = None
+                async with turn.lock:
+                    if (
+                        turn.state != TurnState.STREAMING
+                        or turn.input_complete
+                        or turn.backpressure_active
+                        or turn.last_frame_mono != expected_last_mono
+                    ):
+                        return
+                    expired_conn, expired_snap = self._transition_to_terminal_locked(
+                        turn, TurnState.EXPIRED, error_code="TURN_EXPIRED"
+                    )
+                if expired_snap is not None:
+                    await turn.asr.close()
+                    if expired_conn is not None:
+                        await expired_conn.safe_send(
+                            {"type": "ERROR", "code": "TURN_EXPIRED", "turnId": turn.turn_id}
+                        )
+                    await self.monitor.emit("TURN_TERMINATED", {**expired_snap, "reason": "FRAME_IDLE_TIMEOUT"})
+            except asyncio.CancelledError:
+                return
+
+        turn.idle_timer_task = asyncio.create_task(_idle_watchdog())
 
     def _has_incomplete_gap_locked(self, turn: TurnContext) -> bool:
         """True if any known missing seq exists in Pending[W] or before declared last_seq."""
@@ -950,6 +1122,8 @@ class TurnManager:
         self._cancel_task(turn.gap_timer_task)
         turn.gap_timer_task = None
         turn.gap_timer_seq = None
+        self._cancel_task(turn.idle_timer_task)
+        turn.idle_timer_task = None
         self._cancel_task(turn.delayed_ack_task)
         turn.delayed_ack_task = None
         self._cancel_task(turn.reconnect_timer_task)
@@ -967,6 +1141,8 @@ class TurnManager:
         # Defensive invariant: any ACK advertising rwnd==0 MUST arm backpressure wakeup
         if rwnd == 0:
             turn.backpressure_active = True
+            self._cancel_task(turn.idle_timer_task)
+            turn.idle_timer_task = None
         missing = (
             []
             if turn.backpressure_active
@@ -1076,9 +1252,16 @@ class TurnManager:
                 if turn.state in TERMINAL_STATES or turn.input_complete:
                     return
                 has_gap = self._has_incomplete_gap_locked(turn)
-                # Expire without submitting to dialogue if disconnected, unstarted, or missing frames
-                if turn.state != TurnState.STREAMING or turn.next_seq == 0 or has_gap:
-                    expired_conn, expired_snap = self._transition_to_terminal_locked(turn, TurnState.EXPIRED)
+                is_idle = (
+                    self.config.frame_idle_timeout_sec > 0
+                    and not turn.backpressure_active
+                    and (time.monotonic() - turn.last_frame_mono) >= self.config.frame_idle_timeout_sec
+                )
+                # Expire without submitting to dialogue if disconnected, unstarted, missing frames, or stalled
+                if turn.state != TurnState.STREAMING or turn.next_seq == 0 or has_gap or is_idle:
+                    expired_conn, expired_snap = self._transition_to_terminal_locked(
+                        turn, TurnState.EXPIRED, error_code="TURN_EXPIRED"
+                    )
                 else:
                     cutoff_seq = turn.next_seq - 1
                     self._mark_input_complete_once(
@@ -1102,7 +1285,7 @@ class TurnManager:
 
     async def _asr_writer_loop(self, turn: TurnContext) -> None:
         try:
-            await turn.asr.connect()
+            await asyncio.wait_for(turn.asr.connect(), timeout=self.config.asr_connect_timeout_sec)
 
             while True:
                 frame: AudioFrame | None = None
@@ -1129,7 +1312,9 @@ class TurnManager:
                 if cutoff_seq is not None and frame.seq > cutoff_seq:
                     continue
 
-                partial = await turn.asr.write_frame(frame)
+                partial = await asyncio.wait_for(
+                    turn.asr.write_frame(frame), timeout=self.config.asr_write_timeout_sec
+                )
 
                 wake_ack: dict[str, Any] | None = None
                 stop_upload_msg: dict[str, Any] | None = None
@@ -1155,7 +1340,9 @@ class TurnManager:
                             and turn.audio_queue.free_ratio() >= self.config.low_watermark_free_ratio
                         ):
                             turn.backpressure_active = False
+                            turn.last_frame_mono = time.monotonic()
                             self._maybe_reschedule_gap_timer_locked(turn)
+                            self._maybe_reschedule_idle_timer_locked(turn)
                             wake_ack = self._build_ack_and_reset_counters(turn)
 
                     if partial:
@@ -1176,7 +1363,9 @@ class TurnManager:
                     await conn.safe_send(partial_msg)
                     await self.monitor.emit("ASR_PARTIAL", snap or {})
 
-            segments = await turn.asr.finish_and_get_segments()
+            segments = await asyncio.wait_for(
+                turn.asr.finish_and_get_segments(), timeout=self.config.asr_finish_timeout_sec
+            )
             await self.on_asr_final(
                 turn_id=turn.turn_id,
                 attempt_id=turn.attempt_id,
@@ -1185,8 +1374,12 @@ class TurnManager:
             )
         except asyncio.CancelledError:
             return
+        except asyncio.TimeoutError:
+            notify = turn.state != TurnState.RECONNECTING
+            await self._fail_and_cleanup_turn(turn, TurnState.FAILED, "ASR_TIMEOUT", notify=notify)
         except Exception as exc:
-            await self._fail_and_cleanup_turn(turn, TurnState.FAILED, f"ASR_ERROR:{exc}", notify=True)
+            notify = turn.state != TurnState.RECONNECTING
+            await self._fail_and_cleanup_turn(turn, TurnState.FAILED, f"ASR_ERROR:{exc}", notify=notify)
 
     # ------------------------------------------------------------------
     # Finalization & Stale Callback Isolation
@@ -1300,11 +1493,16 @@ class TurnManager:
         return True
 
     def _transition_to_terminal_locked(
-        self, turn: TurnContext, target_state: TurnState
+        self,
+        turn: TurnContext,
+        target_state: TurnState,
+        *,
+        error_code: str | None = None,
     ) -> tuple[ConnectionHandle | None, dict[str, Any] | None]:
         if turn.state in TERMINAL_STATES:
             return None, None
         turn.state = target_state
+        turn.error_code = error_code or turn.error_code
         conn = turn.active_conn
         turn.pending.clear()
         self._cancel_all_timers(turn)
@@ -1314,6 +1512,7 @@ class TurnManager:
             turn_id=turn.turn_id,
             owner_version=turn.owner_version,
             new_status=target_state.value,
+            error_code=error_code,
         )
         if self._conn_to_turn.get(conn.conn_id) == turn.turn_id:
             self._conn_to_turn.pop(conn.conn_id, None)
@@ -1330,7 +1529,7 @@ class TurnManager:
         notify: bool,
     ) -> None:
         async with turn.lock:
-            conn, snap = self._transition_to_terminal_locked(turn, target_state)
+            conn, snap = self._transition_to_terminal_locked(turn, target_state, error_code=error_code)
         if snap is None:
             return
 
